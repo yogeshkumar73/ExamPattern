@@ -30,12 +30,18 @@ export function UserOnboarding() {
   const [adminPasswordInput, setAdminPasswordInput] = useState("")
   const [adminAuthLoading, setAdminAuthLoading] = useState(false)
   const [adminAuthError, setAdminAuthError] = useState("")
+  const [redirectTarget, setRedirectTarget] = useState<string | null>(null)
 
   // Gmail and input validation
   const GMAIL_REGEX = /^[a-zA-Z0-9](\.?[a-zA-Z0-9_-]+)*@(gmail\.com|googlemail\.com)$/i
   const isValidGmailAddress = (email: string) => GMAIL_REGEX.test(email.trim().toLowerCase())
 
   useEffect(() => {
+    try {
+      const pendingRedirect = sessionStorage.getItem("aura_redirect_after_login")
+      if (pendingRedirect) setRedirectTarget(pendingRedirect)
+    } catch {}
+
     // Read only active session token from sessionStorage / localStorage
     const saved = getStoredSession()
     if (saved?.user && saved?.token) {
@@ -313,6 +319,7 @@ export function UserOnboarding() {
       const data = await res.json()
 
       if (res.ok && data.success) {
+        const signedAdminToken = data.user?.adminToken || generateSessionToken("admin-master", "admin@aurastudy.ai", "admin").token
         const adminSession = {
           id: "admin-master",
           name: "Administrator",
@@ -320,9 +327,9 @@ export function UserOnboarding() {
           role: "admin" as const,
           isAdmin: true,
           profileComplete: true,
+          adminToken: signedAdminToken,
         }
-        const adminToken = generateSessionToken(adminSession.id, adminSession.email, "admin").token
-        storeSession({ user: adminSession, token: adminToken, role: "admin", isAdmin: true })
+        storeSession({ user: adminSession, token: signedAdminToken, role: "admin", isAdmin: true })
         setSessionUser(adminSession)
         setProfileComplete(true)
         setAdmin(true)
@@ -351,10 +358,10 @@ export function UserOnboarding() {
         </CardHeader>
         
         <CardContent className="pt-8 space-y-6">
-          {typeof window !== "undefined" && sessionStorage.getItem("aura_redirect_after_login") && (
+          {redirectTarget && (
             <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-500 text-xs font-semibold flex items-center gap-2">
               <Lock className="w-4 h-4 flex-shrink-0" />
-              <span>Authentication required. Sign in or register to access <strong>{sessionStorage.getItem("aura_redirect_after_login")}</strong>.</span>
+              <span>Authentication required. Sign in or register to access <strong>{redirectTarget}</strong>.</span>
             </div>
           )}
           {mode === "admin" ? (
@@ -1487,7 +1494,7 @@ export function AdminPanel() {
                           {selected.battleHistory && selected.battleHistory.length > 0 ? (
                             <div className="space-y-4">
                               {selected.battleHistory.slice(0, 6).map((battle: any, index: number) => (
-                                <div key={battle.battleId || index} className="rounded-2xl border border-muted/40 bg-muted/5 p-4">
+                                <div key={`${battle.battleId || 'battle'}-${index}`} className="rounded-2xl border border-muted/40 bg-muted/5 p-4">
                                   <div className="flex flex-wrap items-center justify-between gap-2">
                                     <p className="font-black">{battle.mode?.toUpperCase() || 'GAME'} {battle.difficulty?.toUpperCase() || ''}</p>
                                     <Badge className={battle.result === 'win' ? 'bg-emerald-500 text-white' : battle.result === 'loss' ? 'bg-destructive text-white' : 'bg-slate-500 text-white'}>

@@ -176,11 +176,13 @@ export function AdminArenaMonitor({ activeViewMode = "monitor" }: AdminArenaMoni
   const [data, setData] = useState<AnalyticsData | null>(null)
   const [loading, setLoading] = useState(false)
   const [viewTab, setViewTab] = useState<"monitor" | "smartlab" | "prediction">(activeViewMode)
-  const [pollingInterval] = useState<number>(4000)
+  const [pollingInterval] = useState<number>(10000)
   const [isPaused, setIsPaused] = useState(false)
   const [selectedServiceFilter, setSelectedServiceFilter] = useState<string>("all")
   const [lastUpdated, setLastUpdated] = useState<string>("Just now")
   const [mounted, setMounted] = useState(false)
+  const lastHashRef = React.useRef<string>("")
+  const inFlightRef = React.useRef<boolean>(false)
 
   // Sync prop changes
   useEffect(() => {
@@ -189,46 +191,89 @@ export function AdminArenaMonitor({ activeViewMode = "monitor" }: AdminArenaMoni
     }
   }, [activeViewMode])
 
+  const getAdminHeaders = useCallback((): Record<string, string> => {
+    try {
+      const raw = (typeof localStorage !== "undefined" ? localStorage.getItem("aura_session") : null)
+        || (typeof sessionStorage !== "undefined" ? sessionStorage.getItem("aura_session") : null)
+      const fallbackToken = (typeof localStorage !== "undefined" ? localStorage.getItem("aura_session_token") : null)
+        || (typeof sessionStorage !== "undefined" ? sessionStorage.getItem("aura_session_token") : null)
+        || ""
+      const parsed = JSON.parse(raw || "{}")
+      const user = parsed?.user || parsed
+      const adminToken = user?.adminToken || parsed?.adminToken || parsed?.token || user?.token || fallbackToken
+      const headers: Record<string, string> = {
+        "x-session-user": encodeURIComponent(JSON.stringify(user)),
+      }
+      if (adminToken) headers["Authorization"] = `Bearer ${adminToken}`
+      return headers
+    } catch {
+      return {}
+    }
+  }, [])
+
   const fetchAnalytics = useCallback(async (isSilent = false) => {
+    if (inFlightRef.current) return
+    inFlightRef.current = true
     if (!isSilent) setLoading(true)
     try {
-      const res = await fetch("/api/admin/arena-analytics", {
+      const hashQuery = isSilent && lastHashRef.current ? `?hash=${encodeURIComponent(lastHashRef.current)}` : ""
+      const res = await fetch(`/api/admin/arena-analytics${hashQuery}`, {
         headers: {
           "Accept": "application/json",
           "Cache-Control": "no-cache",
+          ...getAdminHeaders(),
         },
+        credentials: "include",
       })
       if (res.ok) {
-        const json: AnalyticsData = await res.json()
-        setData(json)
+        const json: any = await res.json()
+        if (json.unchanged) {
+          setLastUpdated(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }))
+          return
+        }
+        if (json.hash) lastHashRef.current = json.hash
+        setData(json as AnalyticsData)
         setLastUpdated(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }))
       }
     } catch (e) {
       console.warn("[AdminArenaMonitor] Telemetry fetch error:", e)
     } finally {
+      inFlightRef.current = false
       if (!isSilent) setLoading(false)
     }
-  }, [])
+  }, [getAdminHeaders])
 
   useEffect(() => {
     setMounted(true)
     fetchAnalytics()
   }, [fetchAnalytics])
 
-  // Polling timer
+  // Visibility-aware polling timer (pauses when tab is hidden to save bandwidth)
   useEffect(() => {
     if (isPaused || pollingInterval <= 0) return
     const interval = setInterval(() => {
-      fetchAnalytics(true)
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        fetchAnalytics(true)
+      }
     }, pollingInterval)
-    return () => clearInterval(interval)
+
+    const handleVisible = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        fetchAnalytics(true)
+      }
+    }
+    window.addEventListener("visibilitychange", handleVisible)
+    return () => {
+      clearInterval(interval)
+      window.removeEventListener("visibilitychange", handleVisible)
+    }
   }, [fetchAnalytics, isPaused, pollingInterval])
 
   const services = data?.servicesMetrics || FALLBACK_SERVICES
   const summary = data?.summary || {
-    totalRegisteredStudents: 9,
-    liveOnlineStudents: 38,
-    liveBattlesInSession: 14,
+    totalRegisteredStudents: 0,
+    liveOnlineStudents: 0,
+    liveBattlesInSession: 0,
     totalServicesActive: 5,
     systemHealth: "optimal",
     httpProtocol: "HTTP/2",
@@ -650,9 +695,9 @@ ${data.predictionReport24H?.actionableInterventions.map((ai, i) => `${i + 1}. ${
                     <p className="font-bold text-sm">No live actions found for selected filter.</p>
                   </div>
                 ) : (
-                  actions.map(act => (
+                  actions.map((act, idx) => (
                     <div
-                      key={act.id}
+                      key={`${act.id || 'act'}-${idx}`}
                       className="p-3.5 sm:p-4 flex items-center justify-between gap-4 hover:bg-muted/10 transition-colors"
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">

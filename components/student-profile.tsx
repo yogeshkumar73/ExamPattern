@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useEffect, useCallback, useRef } from "react"
+import { getBrowserPublicIp, syncUserLocationFromBrowser } from "@/lib/client-location"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -155,31 +156,6 @@ export function StudentProfile({ initialTab }: { initialTab?: ProfileTab } = {})
   const [toast, setToast] = useState<string | null>(null)
   const [userLocation, setUserLocation] = useState<{ country: string; countryCode: string; city: string; flag: string; ip: string } | null>(null)
 
-  // ── Fetch user country & location from IP ──────────────────────────────────────
-  useEffect(() => {
-    fetch("/api/user/location")
-      .then(res => res.json())
-      .then(data => {
-        if (data && data.country) {
-          setUserLocation(data)
-          if (profile.id && (!profile.country || profile.country !== data.country)) {
-            fetch("/api/user/location", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                userId: profile.id,
-                country: data.country,
-                countryCode: data.countryCode,
-                city: data.city,
-                ip: data.ip,
-              })
-            }).catch(() => {})
-          }
-        }
-      })
-      .catch(() => {})
-  }, [profile.id, profile.country])
-
   // Password reset state inside profile settings
   const [passwordForm, setPasswordForm] = useState({ newPassword: "", confirmPassword: "" })
   const [isResettingPassword, setIsResettingPassword] = useState(false)
@@ -207,11 +183,41 @@ export function StudentProfile({ initialTab }: { initialTab?: ProfileTab } = {})
   // ── Profile Photo Upload via Device (Camera / Gallery / Files) ─────────────
   const fileInputRef = useRef<HTMLInputElement>(null)
 
+  const compressAvatarDataUrl = (rawDataUrl: string): Promise<string> => {
+    return new Promise((resolve) => {
+      if (rawDataUrl.length <= 40_000) {
+        resolve(rawDataUrl)
+        return
+      }
+      const img = new Image()
+      img.onload = () => {
+        try {
+          const maxDim = 256
+          const scale = Math.min(1, maxDim / Math.max(img.width || maxDim, img.height || maxDim))
+          const canvas = document.createElement("canvas")
+          canvas.width = Math.max(64, Math.round((img.width || maxDim) * scale))
+          canvas.height = Math.max(64, Math.round((img.height || maxDim) * scale))
+          const ctx = canvas.getContext("2d")
+          if (!ctx) {
+            resolve(rawDataUrl)
+            return
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+          resolve(canvas.toDataURL("image/jpeg", 0.8))
+        } catch {
+          resolve(rawDataUrl)
+        }
+      }
+      img.onerror = () => resolve(rawDataUrl)
+      img.src = rawDataUrl
+    })
+  }
+
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
 
-    // Limit size to 5MB
+    // Limit raw file size to 5MB before client-side resizing
     if (file.size > 5 * 1024 * 1024) {
       showToast("⚠️ Image file is too large (> 5MB). Please choose a smaller photo.")
       return
@@ -219,8 +225,9 @@ export function StudentProfile({ initialTab }: { initialTab?: ProfileTab } = {})
 
     const reader = new FileReader()
     reader.onload = async (event) => {
-      const base64 = event.target?.result as string
-      if (base64) {
+      const rawBase64 = event.target?.result as string
+      if (rawBase64) {
+        const base64 = await compressAvatarDataUrl(rawBase64)
         const updated = { ...profile, photoUrl: base64 }
         setProfile(updated)
         persistToSession({ photoUrl: base64 })
@@ -270,9 +277,13 @@ export function StudentProfile({ initialTab }: { initialTab?: ProfileTab } = {})
   }
 
   // ── Fetch fresh profile from DB ───────────────────────────────────────────────
-  const fetchProfileFromDB = useCallback(async (email: string, localData: Partial<FullProfile>) => {
+  const fetchProfileFromDB = useCallback(async (email: string, localData: Partial<FullProfile>, forceIpRefresh = false) => {
     try {
-      const res = await fetch(`/api/profile?email=${encodeURIComponent(email)}`)
+      const browserIp = await getBrowserPublicIp(forceIpRefresh).catch(() => null)
+      const browserIpParam = browserIp ? `&browserIp=${encodeURIComponent(browserIp)}` : ""
+      const res = await fetch(`/api/profile?email=${encodeURIComponent(email)}${browserIpParam}`, {
+        headers: browserIp ? { "x-browser-ip": browserIp } : undefined,
+      })
       if (!res.ok) return localData
 
       const data = await res.json()
@@ -291,6 +302,43 @@ export function StudentProfile({ initialTab }: { initialTab?: ProfileTab } = {})
     }
     return localData
   }, [persistToSession])
+
+  // ── Fetch real-time user location from Browser IP once user identity is loaded ──
+  useEffect(() => {
+    if (!profile.id && !profile.email) return
+    let active = true
+    syncUserLocationFromBrowser({
+      userId: profile.id,
+      email: profile.email,
+      currentIp: profile.ip,
+      currentCity: profile.city,
+      currentCountry: profile.country,
+    }).then((data) => {
+      if (!active || !data || !data.country) return
+      setUserLocation({
+        country: data.country,
+        countryCode: data.countryCode,
+        city: data.city,
+        flag: data.flag || "🌍",
+        ip: data.ip || "",
+      })
+      if (
+        data.city !== profile.city ||
+        data.country !== profile.country ||
+        (data.ip && data.ip !== profile.ip)
+      ) {
+        const locPatch = {
+          city: data.city,
+          country: data.country,
+          countryCode: data.countryCode,
+          ip: data.ip || profile.ip,
+        }
+        setProfile(prev => ({ ...prev, ...locPatch }))
+        persistToSession(locPatch)
+      }
+    }).catch(() => {})
+    return () => { active = false }
+  }, [profile.id, profile.email, profile.ip, profile.city, profile.country, persistToSession])
 
   // ── Initial load: localStorage → DB sync ─────────────────────────────────────
   useEffect(() => {
@@ -515,14 +563,43 @@ export function StudentProfile({ initialTab }: { initialTab?: ProfileTab } = {})
     }
   }
 
-  // ── Refresh profile from DB ───────────────────────────────────────────────────
+  // ── Refresh profile from DB & force real-time Browser IP location sync ─────────
   const handleRefresh = async () => {
     if (!profile.email) return
     setIsLoadingProfile(true)
-    const merged = await fetchProfileFromDB(profile.email, profile)
-    setProfile(prev => ({ ...prev, ...merged }))
+    const [merged, locData] = await Promise.all([
+      fetchProfileFromDB(profile.email, profile, true),
+      syncUserLocationFromBrowser({
+        userId: profile.id,
+        email: profile.email,
+        currentIp: profile.ip,
+        currentCity: profile.city,
+        currentCountry: profile.country,
+        force: true,
+      }).catch(() => null),
+    ])
+    const finalMerged = locData?.country
+      ? {
+          ...merged,
+          city: locData.city,
+          country: locData.country,
+          countryCode: locData.countryCode,
+          ip: locData.ip || merged.ip,
+        }
+      : merged
+    if (locData?.country) {
+      setUserLocation({
+        country: locData.country,
+        countryCode: locData.countryCode,
+        city: locData.city,
+        flag: locData.flag || "🌍",
+        ip: locData.ip || "",
+      })
+    }
+    setProfile(prev => ({ ...prev, ...finalMerged }))
+    persistToSession(finalMerged)
     setIsLoadingProfile(false)
-    showToast("🔄 Profile refreshed from server!")
+    showToast("🔄 Profile & browser IP location refreshed!")
   }
 
   // ── Logout ────────────────────────────────────────────────────────────────────
@@ -744,10 +821,13 @@ export function StudentProfile({ initialTab }: { initialTab?: ProfileTab } = {})
                   Level {profile.level}
                 </Badge>
               )}
-              {/* Country & Location from IP */}
+              {/* Country & Location from Real-Time Browser IP */}
               <Badge className="bg-indigo-500/20 text-indigo-300 font-bold border border-indigo-500/30 gap-1.5 px-3">
                 <span>{userLocation?.flag || "🌍"}</span>
-                <span>{userLocation?.city ? `${userLocation.city}, ` : ""}{userLocation?.country || profile.country || "India"}</span>
+                <span>
+                  {(userLocation?.city || profile.city) ? `${userLocation?.city || profile.city}, ` : ""}
+                  {userLocation?.country || profile.country || "Detecting..."}
+                </span>
               </Badge>
             </div>
 
@@ -1193,7 +1273,7 @@ export function StudentProfile({ initialTab }: { initialTab?: ProfileTab } = {})
               {battleActivity.length > 0 ? (
                 <div className="space-y-4">
                   {battleActivity.slice(0, 5).map((battle, index) => (
-                    <div key={battle.battleId || index} className="rounded-2xl border border-muted/40 bg-muted/5 p-4">
+                    <div key={`${battle.battleId || 'battle'}-${index}`} className="rounded-2xl border border-muted/40 bg-muted/5 p-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="font-black text-sm">{(battle.mode || 'Game').toUpperCase()} • {battle.difficulty?.toUpperCase() || 'NORMAL'}</p>
                         <span className={`px-3 py-1 rounded-full text-[10px] font-black ${battle.result === 'win' ? 'bg-emerald-500 text-white' : battle.result === 'loss' ? 'bg-destructive text-white' : 'bg-slate-500 text-white'}`}>

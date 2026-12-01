@@ -7,13 +7,25 @@ import { Badge } from "@/components/ui/badge"
 import { Textarea } from "@/components/ui/textarea"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Users, Play, RotateCcw, CheckCircle, RefreshCw, Star, Sparkles, Mic, PhoneCall, Send, PhoneOff, MessageSquare, Bot, MicOff, AlertCircle, Volume2, Radio, Check, HelpCircle } from "lucide-react"
+import { Users, Play, RotateCcw, CheckCircle, RefreshCw, Star, Sparkles, Mic, PhoneCall, Send, PhoneOff, MessageSquare, Bot, MicOff, AlertCircle, Volume2, Radio, Check, HelpCircle, Upload, FileText, ShieldCheck, SearchCheck, GitBranch, Trash2 } from "lucide-react"
+import { getStoredSession } from "@/lib/session-storage"
+import type {
+  AnswerVerificationResult,
+  InterviewPdfContext,
+  VerifiedInterviewQuestion,
+} from "@/lib/types/interview"
 
 interface InterviewQuestion {
   _id: string
   prompt: string
   category: string
   difficulty: "Easy" | "Medium" | "Hard"
+  source?: "bank" | "pdf" | "ai"
+  verificationStatus?: "verified" | "needs_revision" | "unverified"
+  verificationScore?: number
+  expectedKeyPoints?: string[]
+  crossQuestion?: string
+  recheckNotes?: string
 }
 
 interface MockInterviewState {
@@ -119,6 +131,19 @@ export function InterviewPrepWorkspace() {
   const [solveScore, setSolveScore] = useState(88)
   const [feedbackSummary, setFeedbackSummary] = useState("")
 
+  // PDF Input, Verification & Cross-Question State
+  const [pdfContext, setPdfContext] = useState<InterviewPdfContext | null>(null)
+  const [pastedPdfInput, setPastedPdfInput] = useState("")
+  const [isExtractingPdf, setIsExtractingPdf] = useState(false)
+  const [isGeneratingFromPdf, setIsGeneratingFromPdf] = useState(false)
+  const [pdfError, setPdfError] = useState<string | null>(null)
+  const [customVerifyPrompt, setCustomVerifyPrompt] = useState("")
+  const [recheckingId, setRecheckingId] = useState<string | null>(null)
+  const [activeAnswerCheck, setActiveAnswerCheck] = useState<AnswerVerificationResult | null>(null)
+  const [isVerifyingAnswer, setIsVerifyingAnswer] = useState(false)
+  const [voiceVerdict, setVoiceVerdict] = useState<{ verdict?: string; factCheckNote?: string; engine?: string } | null>(null)
+  const pdfFileInputRef = useRef<HTMLInputElement>(null)
+
   const difficultyColors: Record<string, string> = {
     Easy: "bg-green-500",
     Medium: "bg-yellow-500",
@@ -126,10 +151,9 @@ export function InterviewPrepWorkspace() {
   }
 
   useEffect(() => {
-    const session = localStorage.getItem("aura_session")
-    if (session) {
-      const parsed = JSON.parse(session)
-      setUserId(parsed.user?.id || null)
+    const stored = getStoredSession()
+    if (stored?.user?.id) {
+      setUserId(stored.user.id)
     }
     loadQuestions()
   }, [])
@@ -178,8 +202,215 @@ export function InterviewPrepWorkspace() {
     }
   }
 
+  // ─── PDF Fetch / Extract, Question Verify & Cross-Question Handlers ─────────
+  const handleExtractPdfFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    setPdfError(null)
+    setIsExtractingPdf(true)
+    try {
+      const form = new FormData()
+      form.append("file", file)
+      const res = await fetch("/api/extract-text", { method: "POST", body: form })
+      const data = await res.json()
+      const text = String(data?.text || "").trim()
+      if (!res.ok || text.length < 20) {
+        setPdfError(data?.error || "Could not extract readable text from this PDF. Try pasting text directly.")
+        return
+      }
+      setPastedPdfInput(text.slice(0, 10000))
+      const detected = text
+        .match(/\b[A-Z][a-zA-Z0-9+#-]{2,20}\b/g)
+        ?.filter((w, idx, arr) => arr.indexOf(w) === idx)
+        .slice(0, 6) || [selectedCategory]
+      setPdfContext({
+        fileName: file.name,
+        extractedText: text.slice(0, 10000),
+        charCount: text.length,
+        detectedTopics: detected,
+        loadedAt: new Date().toISOString(),
+      })
+    } catch (err: any) {
+      setPdfError(err?.message || "Failed to fetch and extract PDF.")
+    } finally {
+      setIsExtractingPdf(false)
+    }
+  }
+
+  const handleApplyPastedPdfText = () => {
+    const text = pastedPdfInput.trim()
+    if (text.length < 25) {
+      setPdfError("Please paste at least 25 characters from your PDF or notes.")
+      return
+    }
+    setPdfError(null)
+    const detected = text
+      .match(/\b[A-Z][a-zA-Z0-9+#-]{2,20}\b/g)
+      ?.filter((w, idx, arr) => arr.indexOf(w) === idx)
+      .slice(0, 6) || [selectedCategory]
+    setPdfContext((prev) => ({
+      fileName: prev?.fileName || "Pasted Study PDF / Notes",
+      extractedText: text.slice(0, 10000),
+      charCount: text.length,
+      detectedTopics: detected,
+      loadedAt: new Date().toISOString(),
+    }))
+  }
+
+  const handleClearPdfContext = () => {
+    setPdfContext(null)
+    setPastedPdfInput("")
+    setPdfError(null)
+    if (pdfFileInputRef.current) pdfFileInputRef.current.value = ""
+  }
+
+  const handleGeneratePdfVerifiedQuestions = async () => {
+    const activeText = (pdfContext?.extractedText || pastedPdfInput).trim()
+    if (activeText.length < 25) {
+      setPdfError("Upload a PDF or paste notes (at least 25 characters) first.")
+      return
+    }
+    setPdfError(null)
+    setIsGeneratingFromPdf(true)
+    try {
+      const res = await fetch("/api/interview/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "generate_from_pdf",
+          pdfText: activeText,
+          documentTitle: pdfContext?.fileName || "Student PDF Notes",
+          category: selectedCategory,
+          difficulty: selectedDifficulty,
+          count: Math.max(3, Math.min(8, generateCount || 5)),
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok || !data.success || !Array.isArray(data.questions)) {
+        setPdfError(data.message || "Failed to generate PDF questions.")
+        return
+      }
+      if (Array.isArray(data.detectedTopics) && data.detectedTopics.length > 0) {
+        setPdfContext({
+          fileName: pdfContext?.fileName || "Student PDF Notes",
+          extractedText: activeText.slice(0, 10000),
+          charCount: activeText.length,
+          detectedTopics: data.detectedTopics,
+          loadedAt: new Date().toISOString(),
+        })
+      }
+      const verifiedQs: InterviewQuestion[] = data.questions.map((q: VerifiedInterviewQuestion) => ({
+        _id: q._id,
+        prompt: q.prompt,
+        category: q.category || selectedCategory,
+        difficulty: q.difficulty || (selectedDifficulty as any),
+        source: "pdf",
+        verificationStatus: q.verificationStatus,
+        verificationScore: q.verificationScore,
+        expectedKeyPoints: q.expectedKeyPoints,
+        crossQuestion: q.crossQuestion,
+        recheckNotes: q.recheckNotes,
+      }))
+      setQuestions((prev) => [...verifiedQs, ...prev])
+    } catch (err: any) {
+      setPdfError(err?.message || "Network error generating PDF questions.")
+    } finally {
+      setIsGeneratingFromPdf(false)
+    }
+  }
+
+  const handleRecheckQuestion = async (qId: string, promptText: string, isCustomNew = false) => {
+    const cleanPrompt = promptText.trim()
+    if (!cleanPrompt) return
+    setRecheckingId(qId)
+    try {
+      const res = await fetch("/api/interview/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "recheck_question",
+          prompt: cleanPrompt,
+          category: selectedCategory,
+          difficulty: selectedDifficulty,
+          pdfText: pdfContext?.extractedText || pastedPdfInput || "",
+        }),
+      })
+      const data = await res.json()
+      if (!data.success || !data.verification) return
+      const v = data.verification
+      if (isCustomNew) {
+        const added: InterviewQuestion = {
+          _id: `verified-${Date.now()}`,
+          prompt: v.verifiedPrompt || cleanPrompt,
+          category: selectedCategory,
+          difficulty: selectedDifficulty as any,
+          source: "ai",
+          verificationStatus: v.verificationStatus,
+          verificationScore: v.verificationScore,
+          expectedKeyPoints: v.expectedKeyPoints,
+          crossQuestion: v.crossQuestion,
+          recheckNotes: v.recheckNotes,
+        }
+        setQuestions((prev) => [added, ...prev])
+        setCustomVerifyPrompt("")
+      } else {
+        setQuestions((prev) =>
+          prev.map((q) =>
+            q._id === qId
+              ? {
+                  ...q,
+                  prompt: v.verifiedPrompt || q.prompt,
+                  verificationStatus: v.verificationStatus,
+                  verificationScore: v.verificationScore,
+                  expectedKeyPoints: v.expectedKeyPoints,
+                  crossQuestion: v.crossQuestion,
+                  recheckNotes: v.recheckNotes,
+                }
+              : q
+          )
+        )
+      }
+    } catch (err) {
+      console.error("Failed to recheck question:", err)
+    } finally {
+      setRecheckingId(null)
+    }
+  }
+
+  const handleVerifyCurrentAnswer = async () => {
+    if (!mockInterview || !currentAnswer.trim() || isVerifyingAnswer) return
+    const currentQ = mockInterview.questions[mockInterview.currentQuestionIndex]
+    if (!currentQ) return
+
+    setIsVerifyingAnswer(true)
+    try {
+      const res = await fetch("/api/interview/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "verify_answer",
+          questionPrompt: currentQ.prompt,
+          candidateAnswer: currentAnswer.trim(),
+          category: currentQ.category || selectedCategory,
+          difficulty: currentQ.difficulty || selectedDifficulty,
+          expectedKeyPoints: currentQ.expectedKeyPoints || [],
+          pdfText: pdfContext?.extractedText || pastedPdfInput || "",
+        }),
+      })
+      const data = await res.json()
+      if (data.success && data.verification) {
+        setActiveAnswerCheck(data.verification)
+      }
+    } catch (err) {
+      console.error("Answer verification failed:", err)
+    } finally {
+      setIsVerifyingAnswer(false)
+    }
+  }
+
   const startMockInterview = async () => {
     const activeUserId = userId || "USR-GUESTBYPASS"
+    const pdfOrVerifiedQs = questions.filter((q) => q.source === "pdf" || q.verificationStatus === "verified").slice(0, Math.max(3, generateCount))
     try {
       setIsStarting(true)
       const response = await fetch("/api/interview/mock-interviews", {
@@ -190,6 +421,7 @@ export function InterviewPrepWorkspace() {
           categories: [selectedCategory],
           mode: "Text",
           count: generateCount,
+          customQuestions: pdfOrVerifiedQs.length > 0 ? pdfOrVerifiedQs : undefined,
         }),
       })
 
@@ -205,6 +437,7 @@ export function InterviewPrepWorkspace() {
           status: "running",
         })
         setCurrentAnswer("")
+        setActiveAnswerCheck(null)
         setShowResults(false)
         setActiveTab("setup")
       } else {
@@ -224,6 +457,7 @@ export function InterviewPrepWorkspace() {
     const updatedAnswers = [...mockInterview.answers]
     updatedAnswers[mockInterview.currentQuestionIndex] = currentAnswer
     setCurrentAnswer("")
+    setActiveAnswerCheck(null)
 
     const nextIndex = mockInterview.currentQuestionIndex + 1
     if (nextIndex >= mockInterview.questions.length) {
@@ -280,20 +514,21 @@ export function InterviewPrepWorkspace() {
   const resetInterview = () => {
     setMockInterview(null)
     setCurrentAnswer("")
+    setActiveAnswerCheck(null)
     setShowResults(false)
   }
 
-  // ─── AI Coach Chat (Google Gemini) ──────────────────────────────────────────
-  const handleSendChatMessage = async () => {
-    if (!chatInput.trim() || isChatLoading) return
+  // ─── AI Coach Chat (PDF + Verification + Cross-Questioning) ────────────────
+  const handleSendChatMessage = async (overrideMsg?: string) => {
+    const rawMsg = overrideMsg !== undefined ? overrideMsg : chatInput
+    if (!rawMsg.trim() || isChatLoading) return
 
-    const userMessage = chatInput.trim()
+    const userMessage = rawMsg.trim()
     setChatMessages(prev => [...prev, { role: "user", content: userMessage }])
-    setChatInput("")
+    if (overrideMsg === undefined) setChatInput("")
     setIsChatLoading(true)
 
     try {
-      // Build conversation history for OpenAI (exclude system messages, convert roles)
       const history = chatMessages
         .filter(m => m.role === "ai" || m.role === "user")
         .map(m => ({ role: m.role === "ai" ? "assistant" : "user", content: m.content }))
@@ -305,6 +540,8 @@ export function InterviewPrepWorkspace() {
           messages: [...history, { role: "user", content: userMessage }],
           category: selectedCategory,
           difficulty: selectedDifficulty,
+          pdfContext: pdfContext?.extractedText || pastedPdfInput || "",
+          documentTitle: pdfContext?.fileName || "",
         }),
       })
 
@@ -322,7 +559,7 @@ export function InterviewPrepWorkspace() {
     }
   }
 
-  // ─── Voice Call (Google Gemini + Browser SpeechRecognition + TTS) ─────────────
+  // ─── Voice Call (PDF-Aware + Live Verification + Cross-Questioning + TTS) ──
   const startVoiceCall = async () => {
     setIsCalling(true)
     setIsListening(false)
@@ -331,11 +568,13 @@ export function InterviewPrepWorkspace() {
     setVoiceTranscript("")
     setVoiceError("")
     setVoiceInputText("")
+    setVoiceVerdict(null)
 
-    // Tailored high-probability starter question
-    const starter = HIGH_PROBABILITY_STARTERS[selectedCategory] || 
-      `Hello! I'm your AI Technical Interviewer. Let's do a live mock interview for ${selectedCategory} at ${selectedDifficulty} level. Are you ready to begin?`
-    
+    const starter = pdfContext?.extractedText
+      ? `Welcome to your live mock interview based on your uploaded document ${pdfContext.fileName}. Let's start with ${pdfContext.detectedTopics?.[0] || selectedCategory}: can you explain the core concept from your document and what edge cases could break it?`
+      : HIGH_PROBABILITY_STARTERS[selectedCategory] ||
+        `Hello! I'm your AI Technical Interviewer. Let's do a live mock interview for ${selectedCategory} at ${selectedDifficulty} level. Are you ready to begin?`
+
     setAiVoiceResponse(starter)
     setVoiceConvHistory([{ role: "assistant", content: starter }])
     speakText(starter)
@@ -481,7 +720,7 @@ export function InterviewPrepWorkspace() {
     await sendVoiceMessage(text)
   }
 
-  const sendVoiceMessage = async (transcript: string) => {
+  const sendVoiceMessage = async (transcript: string, voiceMode: "cross_question" | "verify" = "cross_question") => {
     setIsAiThinking(true)
     setAiVoiceResponse("")
 
@@ -497,6 +736,9 @@ export function InterviewPrepWorkspace() {
           conversationHistory: voiceConvHistory,
           category: selectedCategory,
           difficulty: selectedDifficulty,
+          pdfContext: pdfContext?.extractedText || pastedPdfInput || "",
+          documentTitle: pdfContext?.fileName || "",
+          mode: voiceMode,
         }),
       })
 
@@ -505,6 +747,11 @@ export function InterviewPrepWorkspace() {
         ? data.response
         : "Interesting perspective. Can you elaborate on that?"
 
+      setVoiceVerdict({
+        verdict: data.verdict,
+        factCheckNote: data.factCheckNote,
+        engine: data.engine,
+      })
       setAiVoiceResponse(aiReply)
       setVoiceConvHistory([...updatedHistory, { role: "assistant", content: aiReply }])
       speakText(aiReply)
@@ -594,6 +841,140 @@ export function InterviewPrepWorkspace() {
         </div>
       )}
 
+      {/* --- PDF INPUT, FETCH & CROSS-QUESTION / VERIFICATION PANEL --- */}
+      {!mockInterview && !isCalling && (
+        <Card className="border-2 border-cyan-500/20 bg-slate-950/60 shadow-xl">
+          <CardHeader className="pb-3 border-b border-white/10">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="p-2 rounded-xl bg-cyan-500/15 text-cyan-400">
+                  <FileText className="w-5 h-5" />
+                </div>
+                <div>
+                  <CardTitle className="text-base font-black text-white">
+                    PDF Fetch, Question Verifier & Cross-Question Engine
+                  </CardTitle>
+                  <CardDescription className="text-xs">
+                    Upload your resume, syllabus, or study PDF (or paste text) — AI generates grounded interview questions, rechecks accuracy, & probes with cross-questions.
+                  </CardDescription>
+                </div>
+              </div>
+              {pdfContext && (
+                <div className="flex items-center gap-2">
+                  <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold">
+                    <CheckCircle className="w-3 h-3 mr-1" /> PDF Active: {pdfContext.fileName} ({pdfContext.charCount.toLocaleString()} chars)
+                  </Badge>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={handleClearPdfContext}
+                    className="h-7 px-2 text-rose-400 hover:text-rose-300 text-xs"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 mr-1" /> Clear
+                  </Button>
+                </div>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent className="pt-4 space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-start">
+              <div className="md:col-span-4 space-y-2">
+                <input
+                  ref={pdfFileInputRef}
+                  type="file"
+                  accept=".pdf,.txt,.md"
+                  onChange={handleExtractPdfFile}
+                  className="hidden"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => pdfFileInputRef.current?.click()}
+                  disabled={isExtractingPdf}
+                  className="w-full h-24 border-2 border-dashed border-cyan-500/35 hover:border-cyan-400/60 bg-cyan-500/5 hover:bg-cyan-500/10 flex flex-col gap-1.5 rounded-xl"
+                >
+                  {isExtractingPdf ? (
+                    <>
+                      <RefreshCw className="w-5 h-5 animate-spin text-cyan-400" />
+                      <span className="text-xs font-bold text-cyan-300">Fetching PDF Content...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="w-5 h-5 text-cyan-400" />
+                      <span className="text-xs font-black text-white">
+                        {pdfContext ? `Loaded: ${pdfContext.fileName}` : "Upload & Fetch PDF"}
+                      </span>
+                      <span className="text-[10px] text-muted-foreground">PDF, TXT, or MD via unpdf extractor</span>
+                    </>
+                  )}
+                </Button>
+                {pdfContext?.detectedTopics && pdfContext.detectedTopics.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-1">
+                    {pdfContext.detectedTopics.map((topic, idx) => (
+                      <Badge key={idx} variant="outline" className="text-[10px] border-cyan-500/30 text-cyan-300">
+                        {topic}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="md:col-span-8 space-y-2">
+                <Textarea
+                  rows={3}
+                  value={pastedPdfInput}
+                  onChange={(e) => setPastedPdfInput(e.target.value)}
+                  placeholder="Fetched PDF text appears here automatically, or paste project notes / resume bullets / syllabus topics to cross-question & verify..."
+                  className="bg-black/40 border-white/15 text-xs sm:text-sm font-mono rounded-xl resize-y"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={handleApplyPastedPdfText}
+                      disabled={!pastedPdfInput.trim()}
+                      className="text-xs font-bold h-8 rounded-lg border-white/15"
+                    >
+                      <Check className="w-3.5 h-3.5 mr-1 text-emerald-400" /> Use Notes in Chat & Voice
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={handleGeneratePdfVerifiedQuestions}
+                      disabled={isGeneratingFromPdf || (!pdfContext && !pastedPdfInput.trim())}
+                      className="text-xs font-black h-8 rounded-lg bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white"
+                    >
+                      {isGeneratingFromPdf ? (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5 mr-1.5 animate-spin" /> Generating & Verifying...
+                        </>
+                      ) : (
+                        <>
+                          <ShieldCheck className="w-3.5 h-3.5 mr-1.5" /> Generate Verified PDF Questions
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                  <span className="text-[10px] text-muted-foreground">
+                    Works across Assessment, Coach Chat & Live Voice Call
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {pdfError && (
+              <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{pdfError}</span>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
       {/* --- STANDARD ASSESSMENT (Text Mock Interview) --- */}
       {(activeTab === "setup" || mockInterview) && (
         <>
@@ -626,10 +1007,71 @@ export function InterviewPrepWorkspace() {
                       value={currentAnswer}
                       onChange={(e) => setCurrentAnswer(e.target.value)}
                       placeholder="Type your explanation or pseudocode answer here..."
-                      className="h-64 resize-none border-2 p-4 leading-relaxed font-mono"
-                      disabled={isSubmitting}
+                      className="h-52 resize-none border-2 p-4 leading-relaxed font-mono"
+                      disabled={isSubmitting || isVerifyingAnswer}
                     />
-                    <div className="flex gap-3 pt-2">
+
+                    {mockInterview.questions[mockInterview.currentQuestionIndex].crossQuestion && (
+                      <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2">
+                        <GitBranch className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        <div>
+                          <span className="font-black uppercase text-[10px] block text-amber-400">Cross-Question Challenge</span>
+                          <span>{mockInterview.questions[mockInterview.currentQuestionIndex].crossQuestion}</span>
+                        </div>
+                      </div>
+                    )}
+
+                    {activeAnswerCheck && (
+                      <div className={`p-4 rounded-xl border-2 space-y-2.5 text-xs ${
+                        activeAnswerCheck.verdict === "verified"
+                          ? "bg-emerald-500/10 border-emerald-500/40 text-emerald-200"
+                          : activeAnswerCheck.verdict === "partial"
+                          ? "bg-amber-500/10 border-amber-500/40 text-amber-200"
+                          : "bg-rose-500/10 border-rose-500/40 text-rose-200"
+                      }`}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 font-black uppercase">
+                            <SearchCheck className="w-4 h-4" />
+                            <span>
+                              Verification: {activeAnswerCheck.verdict === "verified" ? "Verified Accurate" : activeAnswerCheck.verdict === "partial" ? "Partially Verified" : "Needs Correction"} ({activeAnswerCheck.score}%)
+                            </span>
+                          </div>
+                          <Badge variant="outline" className="text-[10px] font-mono">
+                            {activeAnswerCheck.engine}
+                          </Badge>
+                        </div>
+                        <p className="font-medium leading-relaxed">{activeAnswerCheck.factCheckSummary}</p>
+                        {activeAnswerCheck.missingKeyPoints?.length > 0 && (
+                          <div className="text-[11px] opacity-90">
+                            <strong>Missing Key Points:</strong> {activeAnswerCheck.missingKeyPoints.join(" • ")}
+                          </div>
+                        )}
+                        <div className="p-2.5 rounded-lg bg-black/30 border border-white/10">
+                          <span className="font-black uppercase text-[10px] text-cyan-300 block mb-0.5">
+                            Interviewer Cross-Question:
+                          </span>
+                          <span>{activeAnswerCheck.crossQuestion}</span>
+                        </div>
+                        {activeAnswerCheck.improvedAnswerHint && (
+                          <div className="text-[11px] opacity-80">
+                            <strong>Hint:</strong> {activeAnswerCheck.improvedAnswerHint}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap gap-3 pt-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={handleVerifyCurrentAnswer}
+                        disabled={isSubmitting || isVerifyingAnswer || !currentAnswer.trim()}
+                        size="lg"
+                        className="h-12 border-2 border-cyan-500/40 text-cyan-400 hover:bg-cyan-500/10 font-bold"
+                      >
+                        {isVerifyingAnswer ? <RefreshCw className="w-4 h-4 animate-spin mr-2" /> : <SearchCheck className="w-4 h-4 mr-2" />}
+                        Verify & Cross-Question
+                      </Button>
                       <Button onClick={handleSubmitAnswer} disabled={isSubmitting || !currentAnswer.trim()} size="lg" className="flex-1 h-12 font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-lg">
                         {isSubmitting ? <RefreshCw className="w-4 h-4 animate-spin mr-2" /> : null}
                         {mockInterview.currentQuestionIndex === mockInterview.questions.length - 1 ? "Submit & Evaluate with AI" : "Next Question"}
@@ -740,26 +1182,88 @@ export function InterviewPrepWorkspace() {
               </Card>
 
               <Card className="border-2 border-slate-500/10 shadow-xl">
-                <CardHeader className="bg-muted/10 border-b">
-                  <CardTitle className="text-lg font-black text-slate-500">Curated Question Bank</CardTitle>
+                <CardHeader className="bg-muted/10 border-b flex flex-row items-center justify-between gap-2">
+                  <CardTitle className="text-lg font-black text-slate-400">
+                    Verified Question Bank ({questions.length})
+                  </CardTitle>
+                  {questions.some((q) => q.source === "pdf") && (
+                    <Badge className="bg-cyan-500/20 text-cyan-300 border-cyan-500/30 text-[10px]">
+                      PDF Questions Ready
+                    </Badge>
+                  )}
                 </CardHeader>
-                <CardContent className="pt-6">
+                <CardContent className="pt-5 space-y-4">
+                  {/* Custom Question Verify & Recheck Input */}
+                  <div className="flex gap-2">
+                    <Input
+                      value={customVerifyPrompt}
+                      onChange={(e) => setCustomVerifyPrompt(e.target.value)}
+                      placeholder="Paste or type a question to recheck, verify & add cross-question..."
+                      className="text-xs h-9"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={recheckingId === "custom" || !customVerifyPrompt.trim()}
+                      onClick={() => handleRecheckQuestion("custom", customVerifyPrompt, true)}
+                      className="h-9 px-3 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0"
+                    >
+                      {recheckingId === "custom" ? <RefreshCw className="w-3.5 h-3.5 animate-spin mr-1" /> : <ShieldCheck className="w-3.5 h-3.5 mr-1" />}
+                      Verify & Add
+                    </Button>
+                  </div>
+
                   {questions.length === 0 ? (
                     <p className="text-sm text-muted-foreground font-bold">No questions loaded.</p>
                   ) : (
-                    <div className="space-y-3">
-                      {questions.slice(0, 4).map((q) => (
-                        <div key={q._id} className="border p-3 rounded-lg flex items-center justify-between hover:bg-muted/20 transition-all">
-                          <p className="text-sm font-bold truncate max-w-[200px]">{q.prompt}</p>
-                          <div className="flex gap-2">
-                            <Badge className="bg-slate-500/20 text-slate-700 text-[10px]">{q.category}</Badge>
-                            <Badge className={`${difficultyColors[q.difficulty]} text-white text-[10px]`}>{q.difficulty}</Badge>
+                    <div className="space-y-3 max-h-[340px] overflow-y-auto pr-1">
+                      {questions.slice(0, 6).map((q) => (
+                        <div key={q._id} className="border rounded-xl p-3 space-y-2 hover:bg-muted/20 transition-all">
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="text-xs sm:text-sm font-bold leading-snug flex-1">{q.prompt}</p>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={recheckingId === q._id}
+                              onClick={() => handleRecheckQuestion(q._id, q.prompt, false)}
+                              className="h-7 px-2 text-[10px] font-bold border-cyan-500/30 text-cyan-400 shrink-0"
+                            >
+                              {recheckingId === q._id ? (
+                                <RefreshCw className="w-3 h-3 animate-spin mr-1" />
+                              ) : (
+                                <SearchCheck className="w-3 h-3 mr-1" />
+                              )}
+                              Recheck
+                            </Button>
                           </div>
+                          <div className="flex flex-wrap gap-1.5 items-center">
+                            <Badge className="bg-slate-500/20 text-slate-300 text-[10px]">{q.category}</Badge>
+                            <Badge className={`${difficultyColors[q.difficulty] || "bg-indigo-500"} text-white text-[10px]`}>
+                              {q.difficulty}
+                            </Badge>
+                            {q.source === "pdf" && (
+                              <Badge className="bg-cyan-500/20 text-cyan-300 text-[10px]">From PDF</Badge>
+                            )}
+                            {q.verificationStatus === "verified" && (
+                              <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px]">
+                                <ShieldCheck className="w-3 h-3 mr-1" /> Verified {q.verificationScore ? `${q.verificationScore}%` : ""}
+                              </Badge>
+                            )}
+                          </div>
+                          {q.crossQuestion && (
+                            <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-1.5">
+                              <strong>Cross-Q:</strong> {q.crossQuestion}
+                            </p>
+                          )}
+                          {q.recheckNotes && (
+                            <p className="text-[10px] text-muted-foreground">{q.recheckNotes}</p>
+                          )}
                         </div>
                       ))}
                     </div>
                   )}
-                  <div className="mt-4 flex gap-2 items-center">
+                  <div className="pt-2 flex gap-2 items-center border-t">
                     <input
                       type="number"
                       min={1}
@@ -809,7 +1313,27 @@ export function InterviewPrepWorkspace() {
               </div>
             )}
           </CardContent>
-          <CardFooter className="p-4 border-t bg-muted/10">
+          <CardFooter className="p-4 border-t bg-muted/10 flex-col gap-2">
+            <div className="flex flex-wrap gap-1.5 w-full">
+              <button
+                type="button"
+                onClick={() => handleSendChatMessage("Verify my last answer technically and ask me a strict follow-up cross-question.")}
+                disabled={isChatLoading}
+                className="text-[11px] px-2.5 py-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20 font-bold"
+              >
+                Verify & Cross-Question Me
+              </button>
+              {pdfContext && (
+                <button
+                  type="button"
+                  onClick={() => handleSendChatMessage(`Ask me a tough cross-question directly from my uploaded PDF (${pdfContext.fileName}) and verify my understanding.`)}
+                  disabled={isChatLoading}
+                  className="text-[11px] px-2.5 py-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 font-bold"
+                >
+                  Quiz & Cross-Check My PDF
+                </button>
+              )}
+            </div>
             <div className="flex w-full gap-2 relative">
               <Input
                 value={chatInput}
@@ -820,7 +1344,7 @@ export function InterviewPrepWorkspace() {
                 disabled={isChatLoading}
               />
               <Button
-                onClick={handleSendChatMessage}
+                onClick={() => handleSendChatMessage()}
                 disabled={isChatLoading || !chatInput.trim()}
                 className="absolute right-2 top-2 h-10 w-10 p-0 rounded-xl bg-purple-600 hover:bg-purple-700"
               >
@@ -958,10 +1482,28 @@ export function InterviewPrepWorkspace() {
 
               {!isAiThinking && isCalling && aiVoiceResponse && (
                 <div className="text-center space-y-2 animate-in fade-in zoom-in w-full">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 block">
-                    {isAiSpeaking ? "🔊 Interviewer is speaking..." : "Current Question / Feedback"}
-                  </span>
+                  <div className="flex items-center justify-center gap-2 flex-wrap">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                      {isAiSpeaking ? "🔊 Interviewer is speaking..." : "Current Cross-Question / Feedback"}
+                    </span>
+                    {voiceVerdict?.verdict && (
+                      <Badge className={`text-[10px] ${
+                        voiceVerdict.verdict === "verified"
+                          ? "bg-emerald-600 text-white"
+                          : voiceVerdict.verdict === "needs_correction"
+                          ? "bg-rose-600 text-white"
+                          : "bg-amber-500 text-black"
+                      }`}>
+                        {voiceVerdict.verdict === "verified" ? "Verified" : voiceVerdict.verdict === "needs_correction" ? "Needs Correction" : "Partial / Follow-Up"}
+                      </Badge>
+                    )}
+                  </div>
                   <p className="font-semibold text-foreground text-lg leading-relaxed">{aiVoiceResponse}</p>
+                  {voiceVerdict?.factCheckNote && (
+                    <p className="text-xs text-cyan-300 bg-cyan-500/10 border border-cyan-500/20 rounded-lg px-3 py-1.5 inline-block">
+                      <strong>Verification Check:</strong> {voiceVerdict.factCheckNote}
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -1060,6 +1602,16 @@ export function InterviewPrepWorkspace() {
                     className="text-[11px] px-2.5 py-1 rounded-full border bg-muted/40 hover:bg-muted text-muted-foreground"
                   >
                     Request Hint
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetText = voiceTranscript || "Please verify and cross-question my previous explanation carefully."
+                      sendVoiceMessage(targetText, "verify")
+                    }}
+                    className="text-[11px] px-2.5 py-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 font-bold"
+                  >
+                    Verify & Cross-Question
                   </button>
                   <button
                     type="button"

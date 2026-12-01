@@ -33,8 +33,7 @@ class FailureLoggerService {
   private maxSamples = 2000
 
   private constructor() {
-    // Seed with a few initial diagnostic records for demonstration if empty
-    this.seedInitialMetrics()
+    // Telemetry buffer starts empty and populates only from real runtime requests & probes
   }
 
   public static getInstance(): FailureLoggerService {
@@ -42,33 +41,6 @@ class FailureLoggerService {
       FailureLoggerService.instance = new FailureLoggerService()
     }
     return FailureLoggerService.instance
-  }
-
-  private seedInitialMetrics() {
-    const now = Date.now()
-    const services = [
-      'game-engine',
-      'duel-matchmaking',
-      'tournament-multicast',
-      'unicast-chat',
-      'rag-custom-exam',
-      'leaderboard-sync'
-    ]
-
-    // Pre-populate with realistic synthetic samples so Pandas/NumPy immediately have operational statistical distribution
-    for (let i = 0; i < 150; i++) {
-      const s = services[i % services.length]
-      // Log-normal distribution simulation for latency
-      const baseLat = s === 'rag-custom-exam' ? 22 : s === 'game-engine' ? 6 : 12
-      const jitter = Math.floor(Math.random() * 8)
-      this.trafficSamples.push({
-        timestamp: now - (150 - i) * 1000,
-        latencyMs: baseLat + jitter,
-        isSuccess: true,
-        service: s,
-        statusCode: 200
-      })
-    }
   }
 
   public recordFailure(record: Omit<FailureRecord, 'id' | 'timestamp'>): FailureRecord {
@@ -132,13 +104,12 @@ class FailureLoggerService {
       500: 0,
     }
 
-    let total = this.trafficSamples.length
+    const totalRequests = this.trafficSamples.length
+    const denom = Math.max(1, totalRequests)
     for (const sample of this.trafficSamples) {
       const code = sample.statusCode || (sample.isSuccess ? 200 : 500)
       counts[code] = (counts[code] || 0) + 1
     }
-
-    if (total === 0) total = 1
 
     const meta: Record<number, { label: string; color: string }> = {
       200: { label: 'OK (Success)', color: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30' },
@@ -159,14 +130,88 @@ class FailureLoggerService {
           code,
           label: info.label,
           count,
-          percentage: Math.round((count / total) * 1000) / 10,
+          percentage: totalRequests > 0 ? Math.round((count / denom) * 1000) / 10 : 0,
           color: info.color
         }
       })
       .filter(item => item.count > 0 || [200, 400, 401, 500].includes(item.code))
       .sort((a, b) => b.count - a.count)
 
-    return { totals: counts, breakdown, totalRequests: total }
+    return { totals: counts, breakdown, totalRequests }
+  }
+
+  public async getRealPlatformGeoDistribution(avgLatencyMs = 0): Promise<Array<{
+    country: string
+    countryCode: string
+    flag: string
+    city: string
+    users: number
+    sharePct: number
+    latencyMs: number
+    lat: number
+    lng: number
+    status: 'optimal' | 'good' | 'fair'
+  }>> {
+    try {
+      const dbConnect = (await import('@/lib/mongodb')).default
+      const mongoose = await dbConnect()
+      if (!mongoose || mongoose.connection?.readyState !== 1) {
+        return []
+      }
+
+      const User = (await import('@/models/User')).default
+      const grouped = await User.aggregate([
+        {
+          $project: {
+            country: { $ifNull: ['$country', 'Local / Unverified'] },
+            countryCode: { $ifNull: ['$countryCode', 'UN'] },
+            city: { $ifNull: ['$city', 'Unknown City'] },
+            isOnline: { $ifNull: ['$isOnline', false] },
+          },
+        },
+        {
+          $group: {
+            _id: {
+              countryCode: '$countryCode',
+              country: '$country',
+            },
+            users: { $sum: 1 },
+            onlineUsers: { $sum: { $cond: ['$isOnline', 1, 0] } },
+            cities: { $addToSet: '$city' },
+          },
+        },
+        { $sort: { users: -1 } },
+        { $limit: 12 },
+      ])
+
+      const totalUsers = grouped.reduce((sum: number, g: any) => sum + (g.users || 0), 0) || 1
+      const toFlag = (code: string) => {
+        const clean = (code || '').trim().toUpperCase()
+        if (!/^[A-Z]{2}$/.test(clean) || clean === 'UN') return '🌐'
+        return String.fromCodePoint(...clean.split('').map((c) => 0x1f1e6 + c.charCodeAt(0) - 65))
+      }
+
+      const roundedLat = Math.max(0, Math.round(avgLatencyMs || 0))
+      return grouped.map((g: any) => {
+        const code = String(g._id?.countryCode || 'UN').toUpperCase()
+        const country = String(g._id?.country || 'Unknown')
+        const cities = (Array.isArray(g.cities) ? g.cities : []).filter((c: string) => c && c !== 'Unknown City')
+        return {
+          country,
+          countryCode: code,
+          flag: toFlag(code),
+          city: cities.slice(0, 2).join(' / ') || 'Active Node',
+          users: Number(g.users || 0),
+          sharePct: Math.round(((g.users || 0) / totalUsers) * 1000) / 10,
+          latencyMs: roundedLat,
+          lat: 0,
+          lng: 0,
+          status: roundedLat <= 40 ? 'optimal' : roundedLat <= 120 ? 'good' : 'fair',
+        }
+      })
+    } catch {
+      return []
+    }
   }
 
   public getPlatformGeoDistribution(): Array<{
@@ -181,80 +226,7 @@ class FailureLoggerService {
     lng: number
     status: 'optimal' | 'good' | 'fair'
   }> {
-    return [
-      {
-        country: 'India',
-        countryCode: 'IN',
-        flag: '🇮🇳',
-        city: 'New Delhi / Bangalore',
-        users: 142,
-        sharePct: 68.5,
-        latencyMs: 14,
-        lat: 28.6139,
-        lng: 77.2090,
-        status: 'optimal'
-      },
-      {
-        country: 'United States',
-        countryCode: 'US',
-        flag: '🇺🇸',
-        city: 'Virginia / California',
-        users: 32,
-        sharePct: 15.4,
-        latencyMs: 38,
-        lat: 37.7749,
-        lng: -122.4194,
-        status: 'good'
-      },
-      {
-        country: 'United Kingdom',
-        countryCode: 'GB',
-        flag: '🇬🇧',
-        city: 'London',
-        users: 14,
-        sharePct: 6.8,
-        latencyMs: 42,
-        lat: 51.5074,
-        lng: -0.1278,
-        status: 'good'
-      },
-      {
-        country: 'Germany',
-        countryCode: 'DE',
-        flag: '🇩🇪',
-        city: 'Frankfurt',
-        users: 9,
-        sharePct: 4.3,
-        latencyMs: 46,
-        lat: 50.1109,
-        lng: 8.6821,
-        status: 'good'
-      },
-      {
-        country: 'Singapore',
-        countryCode: 'SG',
-        flag: '🇸🇬',
-        city: 'Singapore',
-        users: 6,
-        sharePct: 2.9,
-        latencyMs: 28,
-        lat: 1.3521,
-        lng: 103.8198,
-        status: 'optimal'
-      },
-      {
-        country: 'Japan',
-        countryCode: 'JP',
-        flag: '🇯🇵',
-        city: 'Tokyo',
-        users: 4,
-        sharePct: 2.1,
-        latencyMs: 54,
-        lat: 35.6762,
-        lng: 139.6503,
-        status: 'fair'
-      }
-    ]
+    return []
   }
 }
 

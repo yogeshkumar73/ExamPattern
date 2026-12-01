@@ -1,6 +1,7 @@
 "use client"
 
-import React, { useState, useEffect, useCallback } from "react"
+import React, { useState, useEffect, useCallback, useRef } from "react"
+import type { NotificationCategory } from "@/lib/types/social"
 import {
   Bell,
   Check,
@@ -19,6 +20,8 @@ import {
   User,
   AlertCircle,
   Trophy,
+  X,
+  UserPlus,
   Zap
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -39,7 +42,7 @@ export interface NotificationItem {
   senderEmail?: string
   title: string
   message: string
-  category: "message" | "direct_message" | "study_invite" | "battle_challenge" | "achievement" | "General" | "system"
+  category: NotificationCategory
   priority: "low" | "normal" | "high" | "urgent"
   actionUrl?: string
   isRead: boolean
@@ -98,37 +101,55 @@ export function NotificationsCenter({
   // Connection & Following State
   const [connectedUsers, setConnectedUsers] = useState<Set<string>>(new Set())
   const [connectingUser, setConnectingUser] = useState<string | null>(null)
+  const lastHashRef = useRef<string>("")
+  const inFlightNotifRef = useRef<boolean>(false)
 
-  // Resolve user identification
-  const effectiveUserId = currentUserId || currentUserEmail || "student-guest"
+  // Resolve user identification (null when unauthenticated guest)
+  const hasAuthenticatedUser = Boolean(currentUserId || currentUserEmail)
+  const effectiveUserId = currentUserId || currentUserEmail || ""
 
-  // Load notifications
+  // Load notifications (bandwidth-optimized via hash check & visibility pause)
   const loadNotifications = useCallback(async (silent = false) => {
-    if (!effectiveUserId) return
+    if (!hasAuthenticatedUser || inFlightNotifRef.current) return
+    inFlightNotifRef.current = true
     if (!silent) setIsLoading(true)
 
     try {
-      const param = currentUserEmail ? `email=${encodeURIComponent(currentUserEmail)}` : `userId=${encodeURIComponent(effectiveUserId)}`
-      const res = await fetch(`/api/notifications?${param}`)
+      const params = new URLSearchParams()
+      if (currentUserId) params.set("userId", currentUserId)
+      if (currentUserEmail) params.set("email", currentUserEmail)
+      if (silent && lastHashRef.current) params.set("hash", lastHashRef.current)
+
+      const res = await fetch(`/api/notifications?${params.toString()}`)
       const data = await res.json()
+
+      if (data.success && data.unchanged) {
+        if (typeof data.unreadCount === "number") {
+          setUnreadCount(data.unreadCount)
+        }
+        return
+      }
 
       if (data.success && Array.isArray(data.notifications)) {
         const twelveHoursAgo = Date.now() - 12 * 60 * 60 * 1000
         const activeNotifs = data.notifications.filter(
           (n: NotificationItem) => !n.isRead && new Date(n.createdAt).getTime() >= twelveHoursAgo
         )
+        lastHashRef.current = data.hash || ""
         setNotifications(activeNotifs)
         setUnreadCount(activeNotifs.length)
       }
     } catch (err) {
       console.warn("Failed to load notifications:", err)
     } finally {
+      inFlightNotifRef.current = false
       if (!silent) setIsLoading(false)
     }
-  }, [effectiveUserId, currentUserEmail])
+  }, [hasAuthenticatedUser, currentUserId, currentUserEmail])
 
-  // Load recipients
+  // Load recipients (Admin Compose only — avoids wasted bandwidth for student users)
   const loadRecipients = useCallback(async () => {
+    if (!isAdmin) return
     try {
       const res = await fetch(`/api/notifications?action=recipients${currentUserId ? `&userId=${currentUserId}` : ""}`)
       const data = await res.json()
@@ -138,19 +159,42 @@ export function NotificationsCenter({
     } catch (err) {
       console.warn("Failed to load recipients:", err)
     }
-  }, [currentUserId])
+  }, [isAdmin, currentUserId])
 
-  // Initial load and periodic polling every 15s
+  // Initial load and visibility-aware polling (saves bandwidth when tab is hidden)
   useEffect(() => {
+    if (!hasAuthenticatedUser) {
+      setNotifications([])
+      setUnreadCount(0)
+      return
+    }
+
     loadNotifications()
-    loadRecipients()
+    if (isAdmin) loadRecipients()
 
     const interval = setInterval(() => {
-      loadNotifications(true)
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        loadNotifications(true)
+      }
     }, 15000)
 
-    return () => clearInterval(interval)
-  }, [loadNotifications, loadRecipients])
+    const handleVisibilityOrRefresh = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        loadNotifications(true)
+      }
+    }
+
+    window.addEventListener("visibilitychange", handleVisibilityOrRefresh)
+    window.addEventListener("notifications-refresh", handleVisibilityOrRefresh)
+    window.addEventListener("friends-updated", handleVisibilityOrRefresh)
+
+    return () => {
+      clearInterval(interval)
+      window.removeEventListener("visibilitychange", handleVisibilityOrRefresh)
+      window.removeEventListener("notifications-refresh", handleVisibilityOrRefresh)
+      window.removeEventListener("friends-updated", handleVisibilityOrRefresh)
+    }
+  }, [hasAuthenticatedUser, isAdmin, loadNotifications, loadRecipients])
 
   // Mark single notification read (automatically removes it once seen)
   const handleMarkRead = async (notificationId: string) => {
@@ -202,33 +246,61 @@ export function NotificationsCenter({
 
   // Accept friend request & create follower connection
   const handleAcceptConnection = async (notif: NotificationItem) => {
-    if (!notif.senderId || !currentUserId) return
+    const targetUserId = currentUserId || currentUserEmail
+    if (!notif.senderId || !targetUserId) return
     setConnectingUser(notif.senderId)
     try {
       // 1. Accept friend request in Arena
-      await fetch('/api/arena/friends', {
+      const res = await fetch('/api/arena/friends', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'accept',
-          userId: currentUserId,
+          userId: targetUserId,
           friendId: notif.senderId,
         }),
       })
 
-      // 2. Follow user mutually
-      await fetch(`/api/users/${notif.senderId}/follow`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ currentUserId }),
-      }).catch(() => {})
+      if (res.ok) {
+        // 2. Follow user mutually
+        await fetch(`/api/users/${notif.senderId}/follow`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ currentUserId: targetUserId }),
+        }).catch(() => {})
 
-      // 3. Mark notification as read
-      await handleMarkRead(notif._id)
+        // 3. Mark notification as read & remove from inbox
+        await handleMarkRead(notif._id)
 
-      setConnectedUsers(prev => new Set(prev).add(notif.senderId!))
+        setConnectedUsers(prev => new Set(prev).add(notif.senderId!))
+        window.dispatchEvent(new CustomEvent('friends-updated'))
+      }
     } catch (err) {
       console.warn("Error accepting connection:", err)
+    } finally {
+      setConnectingUser(null)
+    }
+  }
+
+  // Decline incoming friend request directly from notifications
+  const handleDeclineFriendRequest = async (notif: NotificationItem) => {
+    const targetUserId = currentUserId || currentUserEmail
+    if (!notif.senderId || !targetUserId) return
+    setConnectingUser(notif.senderId)
+    try {
+      await fetch('/api/arena/friends', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'decline',
+          userId: targetUserId,
+          friendId: notif.senderId,
+        }),
+      })
+      await handleMarkRead(notif._id)
+      window.dispatchEvent(new CustomEvent('friends-updated'))
+    } catch (err) {
+      console.warn("Error declining friend request:", err)
     } finally {
       setConnectingUser(null)
     }
@@ -320,8 +392,9 @@ export function NotificationsCenter({
     const twelveHoursAgo = Date.now() - 12 * 60 * 60 * 1000
     if (new Date(n.createdAt).getTime() < twelveHoursAgo || n.isRead) return false
     if (categoryFilter === "unread") return true
+    if (categoryFilter === "friends") return n.category === "friend_request"
     if (categoryFilter === "direct") return n.category === "direct_message" || n.category === "message"
-    if (categoryFilter === "invites") return n.category === "study_invite" || n.category === "battle_challenge"
+    if (categoryFilter === "invites") return n.category === "study_invite" || n.category === "battle_challenge" || n.category === "friend_request"
     return true
   })
 
@@ -340,6 +413,8 @@ export function NotificationsCenter({
 
   const getCategoryBadge = (cat: string) => {
     switch (cat) {
+      case "friend_request":
+        return <Badge className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-[10px]">Friend Request</Badge>
       case "direct_message":
       case "message":
         return <Badge className="bg-indigo-500/20 text-indigo-400 border border-indigo-500/30 text-[10px]">Message</Badge>
@@ -480,6 +555,7 @@ export function NotificationsCenter({
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
             {[
               { id: "all", label: "All" },
+              { id: "friends", label: "Friend Requests" },
               { id: "unread", label: `Unread (${unreadCount})` },
               { id: "direct", label: "Messages" },
               { id: "invites", label: "Invites & Battles" },
@@ -588,7 +664,40 @@ export function NotificationsCenter({
                             )}
                           </Button>
                         )}
-                        {item.category !== "battle_challenge" && (
+                        {item.category === "friend_request" && item.senderId && (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={connectedUsers.has(item.senderId) || connectingUser === item.senderId}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleAcceptConnection(item)
+                              }}
+                              className="h-6 px-2.5 text-[10px] font-black text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-sm"
+                            >
+                              <UserPlus className="w-3 h-3 mr-1" />
+                              {connectedUsers.has(item.senderId)
+                                ? "Accepted"
+                                : connectingUser === item.senderId
+                                ? "Accepting..."
+                                : "Accept Friend"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={connectingUser === item.senderId}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleDeclineFriendRequest(item)
+                              }}
+                              className="h-6 px-2 text-[10px] font-bold text-rose-400 hover:bg-rose-500/10 rounded-lg"
+                            >
+                              <X className="w-3 h-3 mr-1" /> Decline
+                            </Button>
+                          </>
+                        )}
+                        {item.category !== "battle_challenge" && item.category !== "friend_request" && (
                           <>
                             <Button
                               size="sm"
@@ -604,7 +713,7 @@ export function NotificationsCenter({
                             >
                               <User className="w-3 h-3 mr-1" /> Profile
                             </Button>
-                            {item.senderId && item.senderId !== currentUserId && (
+                            {item.senderId && item.senderId !== currentUserId && !item.title?.toLowerCase().includes("accepted your friend request") && (
                               <Button
                                 size="sm"
                                 variant="ghost"

@@ -28,13 +28,16 @@ import {
   HelpCircle,
   Hash,
   Send,
-  MessageSquare
+  MessageSquare,
+  Plus,
+  Pencil
 } from "lucide-react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import { useNav } from "@/hooks/use-nav"
+import { getStoredSession } from "@/lib/session-storage"
 
 export interface PaperItem {
   _id: string
@@ -76,7 +79,22 @@ export function AdminPaperVerification({ onCountChange }: AdminPaperVerification
   const [inspectPaper, setInspectPaper] = useState<PaperItem | null>(null)
   const [inspectTab, setInspectTab] = useState<"questions" | "syllabus" | "meta">("questions")
   const [copiedRefId, setCopiedRefId] = useState<string | null>(null)
-  const [bannerNotice, setBannerNotice] = useState<{ text: string; type: "success" | "info" } | null>(null)
+  const [bannerNotice, setBannerNotice] = useState<{ text: string; type: "success" | "info" | "error" } | null>(null)
+
+  // CRUD Create / Edit Paper modal state
+  const [crudModalOpen, setCrudModalOpen] = useState(false)
+  const [editingPaper, setEditingPaper] = useState<PaperItem | null>(null)
+  const [crudSaving, setCrudSaving] = useState(false)
+  const [crudForm, setCrudForm] = useState({
+    title: "",
+    section: "CBSE",
+    subject: "",
+    year: String(new Date().getFullYear()),
+    syllabus: "",
+    description: "",
+    fileName: "",
+    isApproved: true,
+  })
 
   const [stats, setStats] = useState({
     total: 0,
@@ -84,11 +102,45 @@ export function AdminPaperVerification({ onCountChange }: AdminPaperVerification
     approvedCount: 0,
   })
 
+  const getAdminHeaders = useCallback((): Record<string, string> => {
+    const stored = typeof window !== "undefined" ? getStoredSession() : null
+    const userPayload = sessionUser || stored?.user || {
+      id: "admin-master",
+      name: "Administrator",
+      role: "admin",
+      isAdmin: true,
+    }
+    const adminToken =
+      (userPayload as any)?.adminToken ||
+      (stored?.user as any)?.adminToken ||
+      stored?.token ||
+      (typeof localStorage !== "undefined" ? localStorage.getItem("aura_session_token") : null) ||
+      ""
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "x-session-user": encodeURIComponent(JSON.stringify({
+        ...userPayload,
+        role: "admin",
+        isAdmin: true,
+        ...(adminToken ? { adminToken } : {}),
+      })),
+    }
+    if (adminToken) {
+      headers["Authorization"] = `Bearer ${adminToken}`
+    }
+    return headers
+  }, [sessionUser])
+
+  const showBanner = (text: string, type: "success" | "info" | "error") => {
+    setBannerNotice({ text, type })
+    setTimeout(() => setBannerNotice(null), 6000)
+  }
+
   const fetchPapers = useCallback(async () => {
     setLoading(true)
     try {
       const url = `/api/admin/papers-moderation?status=${statusFilter}&search=${encodeURIComponent(searchQuery)}`
-      const res = await fetch(url)
+      const res = await fetch(url, { headers: getAdminHeaders(), credentials: "include" })
       const data = await res.json()
       if (res.ok && data.success) {
         setPapers(data.papers || [])
@@ -98,13 +150,16 @@ export function AdminPaperVerification({ onCountChange }: AdminPaperVerification
             onCountChange(data.stats.pendingCount)
           }
         }
+      } else {
+        showBanner(data.message || "Failed to load papers.", "error")
       }
     } catch (err) {
       console.warn("Failed to fetch papers for moderation:", err)
+      showBanner("Network error loading papers.", "error")
     } finally {
       setLoading(false)
     }
-  }, [statusFilter, searchQuery, onCountChange])
+  }, [statusFilter, searchQuery, onCountChange, getAdminHeaders])
 
   useEffect(() => {
     fetchPapers()
@@ -124,26 +179,28 @@ export function AdminPaperVerification({ onCountChange }: AdminPaperVerification
     try {
       const res = await fetch("/api/admin/papers-moderation", {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders(),
+        credentials: "include",
         body: JSON.stringify({
           paperId,
           action: "approve",
-          adminName: sessionUser?.name || "SuperAdmin",
+          adminName: sessionUser?.name || "Administrator",
         }),
       })
-      if (res.ok) {
-        setPapers(prev =>
-          prev.map(p => (p._id === paperId || p.paperId === paperId ? { ...p, isApproved: true } : p))
+      const data = await res.json()
+      if (res.ok && data.success) {
+        showBanner(
+          `✅ Paper approved (Ref #${refCode})! Published to Community Paper Repository & notification sent to ${target?.uploaderName || "student"}.`,
+          "success"
         )
-        setBannerNotice({
-          text: `✅ Paper approved (Ref #${refCode})! Notification & message dispatched to ${target?.uploaderName || "student"} (${target?.uploaderEmail || "portal user"}).`,
-          type: "success",
-        })
-        setTimeout(() => setBannerNotice(null), 6000)
-        fetchPapers()
+        setSelectedIds(prev => prev.filter(id => id !== paperId))
+        await fetchPapers()
+      } else {
+        showBanner(data.message || "Failed to approve paper.", "error")
       }
     } catch (err) {
       console.error("Failed to approve paper:", err)
+      showBanner("Error approving paper.", "error")
     } finally {
       setActionLoadingId(null)
     }
@@ -157,35 +214,164 @@ export function AdminPaperVerification({ onCountChange }: AdminPaperVerification
     try {
       const res = await fetch("/api/admin/papers-moderation", {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: getAdminHeaders(),
+        credentials: "include",
         body: JSON.stringify({
           paperId,
           action: "reject",
           rejectionReason: rejectionReason.trim() || "Paper does not meet verification guidelines",
-          adminName: sessionUser?.name || "SuperAdmin",
+          adminName: sessionUser?.name || "Administrator",
         }),
       })
-      if (res.ok) {
-        setPapers(prev =>
-          prev.map(p =>
-            p._id === paperId || p.paperId === paperId
-              ? { ...p, isApproved: false, rejectionReason: rejectionReason.trim() }
-              : p
-          )
+      const data = await res.json()
+      if (res.ok && data.success) {
+        showBanner(
+          `⚠️ Paper rejected (Ref #${refCode}). Feedback notice & reason sent to ${target?.uploaderName || "student"}.`,
+          "info"
         )
-        setBannerNotice({
-          text: `⚠️ Paper rejected (Ref #${refCode}). Feedback notice & reason sent to ${target?.uploaderName || "student"}.`,
-          type: "info",
-        })
-        setTimeout(() => setBannerNotice(null), 6000)
         setRejectionModalId(null)
         setRejectionReason("")
-        fetchPapers()
+        await fetchPapers()
+      } else {
+        showBanner(data.message || "Failed to reject paper.", "error")
       }
     } catch (err) {
       console.error("Failed to reject paper:", err)
+      showBanner("Error rejecting paper.", "error")
     } finally {
       setActionLoadingId(null)
+    }
+  }
+
+  const handleDeletePaper = async (paper: PaperItem) => {
+    if (!confirm(`Delete "${paper.title}" permanently from the archive?`)) return
+    const targetId = paper._id || paper.paperId
+    setActionLoadingId(targetId)
+    try {
+      const res = await fetch(`/api/admin/papers-moderation?paperId=${encodeURIComponent(targetId)}`, {
+        method: "DELETE",
+        headers: getAdminHeaders(),
+        credentials: "include",
+      })
+      const data = await res.json()
+      if (res.ok && data.success) {
+        showBanner(`🗑️ Deleted "${paper.title}" from paper archive.`, "info")
+        setSelectedIds(prev => prev.filter(id => id !== paper._id && id !== paper.paperId))
+        if (inspectPaper?._id === paper._id) setInspectPaper(null)
+        await fetchPapers()
+      } else {
+        showBanner(data.message || "Failed to delete paper.", "error")
+      }
+    } catch (err) {
+      console.error("Failed to delete paper:", err)
+      showBanner("Error deleting paper.", "error")
+    } finally {
+      setActionLoadingId(null)
+    }
+  }
+
+  const openCreateModal = () => {
+    setEditingPaper(null)
+    setCrudForm({
+      title: "",
+      section: "CBSE",
+      subject: "",
+      year: String(new Date().getFullYear()),
+      syllabus: "",
+      description: "",
+      fileName: "",
+      isApproved: true,
+    })
+    setCrudModalOpen(true)
+  }
+
+  const openEditModal = (p: PaperItem) => {
+    setEditingPaper(p)
+    setCrudForm({
+      title: p.title || "",
+      section: p.section || p.examType || "CBSE",
+      subject: p.subject || "",
+      year: String(p.year || new Date().getFullYear()),
+      syllabus: p.syllabus || "",
+      description: p.description || "",
+      fileName: p.fileName || "",
+      isApproved: Boolean(p.isApproved),
+    })
+    setCrudModalOpen(true)
+  }
+
+  const handleSaveCrudPaper = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!crudForm.title.trim()) {
+      showBanner("Paper title is required.", "error")
+      return
+    }
+    setCrudSaving(true)
+    try {
+      if (editingPaper) {
+        const res = await fetch("/api/admin/papers-moderation", {
+          method: "PATCH",
+          headers: getAdminHeaders(),
+          body: JSON.stringify({
+            paperId: editingPaper._id || editingPaper.paperId,
+            action: "update",
+            adminName: sessionUser?.name || "Administrator",
+            updates: {
+              title: crudForm.title.trim(),
+              section: crudForm.section.trim(),
+              examType: crudForm.section.trim(),
+              stream: crudForm.section.trim().toLowerCase(),
+              subject: crudForm.subject.trim() || crudForm.section.trim(),
+              year: Number(crudForm.year) || new Date().getFullYear(),
+              syllabus: crudForm.syllabus.trim(),
+              description: crudForm.description.trim(),
+              fileName: crudForm.fileName.trim() || editingPaper.fileName,
+              isApproved: crudForm.isApproved,
+            },
+          }),
+        })
+        const data = await res.json()
+        if (res.ok && data.success) {
+          showBanner(`✏️ Updated "${crudForm.title.trim()}" successfully.`, "success")
+          setCrudModalOpen(false)
+          setEditingPaper(null)
+          await fetchPapers()
+        } else {
+          showBanner(data.message || "Failed to update paper.", "error")
+        }
+      } else {
+        const res = await fetch("/api/admin/papers-moderation", {
+          method: "POST",
+          headers: getAdminHeaders(),
+          credentials: "include",
+          body: JSON.stringify({
+            title: crudForm.title.trim(),
+            section: crudForm.section.trim(),
+            examType: crudForm.section.trim(),
+            stream: crudForm.section.trim().toLowerCase(),
+            subject: crudForm.subject.trim() || crudForm.section.trim(),
+            year: Number(crudForm.year) || new Date().getFullYear(),
+            syllabus: crudForm.syllabus.trim(),
+            description: crudForm.description.trim(),
+            fileName: crudForm.fileName.trim() || `${crudForm.title.trim().replace(/\s+/g, "_")}.pdf`,
+            isApproved: crudForm.isApproved,
+            adminName: sessionUser?.name || "Administrator",
+          }),
+        })
+        const data = await res.json()
+        if (res.ok && data.success) {
+          showBanner(`✅ Created "${crudForm.title.trim()}" successfully.`, "success")
+          setCrudModalOpen(false)
+          await fetchPapers()
+        } else {
+          showBanner(data.message || "Failed to create paper.", "error")
+        }
+      }
+    } catch (err) {
+      console.error("CRUD paper save error:", err)
+      showBanner("Error saving paper.", "error")
+    } finally {
+      setCrudSaving(false)
     }
   }
 
@@ -193,26 +379,50 @@ export function AdminPaperVerification({ onCountChange }: AdminPaperVerification
     if (selectedIds.length === 0) return
     setLoading(true)
     try {
+      let approvedCount = 0
       for (const id of selectedIds) {
-        await fetch("/api/admin/papers-moderation", {
+        const res = await fetch("/api/admin/papers-moderation", {
           method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ 
-            paperId: id, 
+          headers: getAdminHeaders(),
+          body: JSON.stringify({
+            paperId: id,
             action: "approve",
-            adminName: sessionUser?.name || "SuperAdmin",
+            adminName: sessionUser?.name || "Administrator",
           }),
         })
+        if (res.ok) approvedCount++
       }
-      setBannerNotice({
-        text: `✅ ${selectedIds.length} papers approved and notifications dispatched to all students!`,
-        type: "success",
-      })
-      setTimeout(() => setBannerNotice(null), 6000)
+      showBanner(`✅ ${approvedCount} paper(s) approved and notifications dispatched!`, "success")
       setSelectedIds([])
-      fetchPapers()
+      await fetchPapers()
     } catch (err) {
       console.error("Bulk approve error:", err)
+      showBanner("Bulk approve encountered an error.", "error")
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.length === 0) return
+    if (!confirm(`Delete ${selectedIds.length} selected paper(s) permanently?`)) return
+    setLoading(true)
+    try {
+      let deletedCount = 0
+      for (const id of selectedIds) {
+        const res = await fetch(`/api/admin/papers-moderation?paperId=${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          headers: getAdminHeaders(),
+          credentials: "include",
+        })
+        if (res.ok) deletedCount++
+      }
+      showBanner(`🗑️ Deleted ${deletedCount} selected paper(s).`, "info")
+      setSelectedIds([])
+      await fetchPapers()
+    } catch (err) {
+      console.error("Bulk delete error:", err)
+      showBanner("Bulk delete encountered an error.", "error")
     } finally {
       setLoading(false)
     }
@@ -308,6 +518,8 @@ VERIFIED BY AURA STUDY AI • REFERENCE ID: #${refCode}
           className={`p-4 rounded-xl border flex items-center justify-between gap-3 text-xs font-bold shadow-lg animate-in fade-in slide-in-from-top-2 ${
             bannerNotice.type === "success"
               ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+              : bannerNotice.type === "error"
+              ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
               : "bg-amber-500/15 border-amber-500/40 text-amber-300"
           }`}
         >
@@ -388,6 +600,15 @@ VERIFIED BY AURA STUDY AI • REFERENCE ID: #${refCode}
 
           <div className="flex items-center gap-2 flex-wrap">
             <Button
+              size="sm"
+              onClick={openCreateModal}
+              className="gap-1.5 font-black text-xs h-9 bg-primary hover:bg-primary/90 text-primary-foreground"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Paper
+            </Button>
+
+            <Button
               variant="outline"
               size="sm"
               onClick={fetchPapers}
@@ -401,7 +622,7 @@ VERIFIED BY AURA STUDY AI • REFERENCE ID: #${refCode}
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setStep("repository")}
+              onClick={() => setStep("community")}
               className="gap-2 font-bold text-xs h-9 border-primary/30 text-primary hover:bg-primary/10"
             >
               <ExternalLink className="w-3.5 h-3.5" />
@@ -473,6 +694,15 @@ VERIFIED BY AURA STUDY AI • REFERENCE ID: #${refCode}
                 >
                   <CheckSquare className="w-3.5 h-3.5" />
                   Approve Selected ({selectedIds.length})
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleBulkDelete}
+                  className="border-rose-500/40 text-rose-400 hover:bg-rose-500/10 text-xs font-black h-8 gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete Selected
                 </Button>
                 <Button
                   variant="ghost"
@@ -715,6 +945,32 @@ VERIFIED BY AURA STUDY AI • REFERENCE ID: #${refCode}
                         >
                           <XSquare className="w-3.5 h-3.5" />
                           Reject
+                        </Button>
+
+                        {/* Edit Paper Metadata Button (CRUD Update) */}
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => openEditModal(p)}
+                          disabled={actionLoadingId === p._id}
+                          className="h-8 text-xs font-bold text-indigo-400 border-indigo-500/30 hover:bg-indigo-500/10 gap-1.5"
+                          title="Edit paper metadata"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          Edit
+                        </Button>
+
+                        {/* Delete Paper Button (CRUD Delete) */}
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => handleDeletePaper(p)}
+                          disabled={actionLoadingId === p._id}
+                          className="h-8 text-xs font-bold text-rose-400 border-rose-500/30 hover:bg-rose-500/10 gap-1.5"
+                          title="Delete paper"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete
                         </Button>
                       </div>
                     </div>
@@ -1034,7 +1290,7 @@ VERIFIED BY AURA STUDY AI • REFERENCE ID: #${refCode}
                   Target: <strong className="text-foreground">{inspectPaper.uploaderName || "Student"}</strong>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <Button
                     variant="outline"
                     size="sm"
@@ -1042,6 +1298,30 @@ VERIFIED BY AURA STUDY AI • REFERENCE ID: #${refCode}
                     className="text-xs font-bold h-9"
                   >
                     Close
+                  </Button>
+
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      const target = inspectPaper
+                      setInspectPaper(null)
+                      openEditModal(target)
+                    }}
+                    className="h-9 text-xs font-bold text-indigo-400 border-indigo-500/30 hover:bg-indigo-500/10 gap-1.5"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    Edit
+                  </Button>
+
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleDeletePaper(inspectPaper)}
+                    className="h-9 text-xs font-bold text-rose-400 border-rose-500/30 hover:bg-rose-500/10 gap-1.5"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete
                   </Button>
 
                   <Button
@@ -1076,6 +1356,127 @@ VERIFIED BY AURA STUDY AI • REFERENCE ID: #${refCode}
           </div>
         )
       })()}
+
+      {/* 5. Admin Create / Edit Paper CRUD Modal */}
+      {crudModalOpen && (
+        <div className="fixed inset-0 z-50 bg-background/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 animate-in fade-in">
+          <Card className="max-w-xl w-full border-2 shadow-2xl bg-card overflow-hidden">
+            <CardHeader className="bg-muted/30 border-b flex flex-row items-center justify-between py-3 px-6">
+              <div>
+                <CardTitle className="text-base font-black flex items-center gap-2">
+                  {editingPaper ? <Pencil className="w-4 h-4 text-indigo-400" /> : <Plus className="w-4 h-4 text-primary" />}
+                  {editingPaper ? "Edit Past Paper Details" : "Add New Past Paper"}
+                </CardTitle>
+                <CardDescription className="text-[11px]">
+                  {editingPaper ? "Update paper metadata, syllabus, or approval status." : "Create and optionally publish a past paper directly to the archive."}
+                </CardDescription>
+              </div>
+              <Button variant="ghost" size="sm" onClick={() => setCrudModalOpen(false)} className="h-8 w-8 p-0">
+                <X className="w-4 h-4" />
+              </Button>
+            </CardHeader>
+
+            <form onSubmit={handleSaveCrudPaper}>
+              <CardContent className="p-6 space-y-4 text-xs">
+                <div className="space-y-1">
+                  <label className="font-bold text-foreground">Paper Title *</label>
+                  <Input
+                    required
+                    value={crudForm.title}
+                    onChange={e => setCrudForm(prev => ({ ...prev, title: e.target.value }))}
+                    placeholder="e.g. GATE 2024 Computer Science Paper"
+                    className="h-9 text-xs"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label className="font-bold text-foreground">Exam / Section</label>
+                    <Input
+                      value={crudForm.section}
+                      onChange={e => setCrudForm(prev => ({ ...prev, section: e.target.value }))}
+                      placeholder="CBSE / GATE / UPSC"
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="font-bold text-foreground">Subject</label>
+                    <Input
+                      value={crudForm.subject}
+                      onChange={e => setCrudForm(prev => ({ ...prev, subject: e.target.value }))}
+                      placeholder="Physics / CS / Chemistry"
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="font-bold text-foreground">Year</label>
+                    <Input
+                      type="number"
+                      min={1990}
+                      max={2035}
+                      value={crudForm.year}
+                      onChange={e => setCrudForm(prev => ({ ...prev, year: e.target.value }))}
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-bold text-foreground">Extracted Syllabus / Units</label>
+                  <textarea
+                    rows={3}
+                    value={crudForm.syllabus}
+                    onChange={e => setCrudForm(prev => ({ ...prev, syllabus: e.target.value }))}
+                    placeholder="Unit 1: ..., Unit 2: ..., Unit 3: ..."
+                    className="w-full rounded-lg border border-input bg-background px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-primary"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="font-bold text-foreground">Description / Notes</label>
+                  <Input
+                    value={crudForm.description}
+                    onChange={e => setCrudForm(prev => ({ ...prev, description: e.target.value }))}
+                    placeholder="Short overview of paper content..."
+                    className="h-9 text-xs"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                  <div className="space-y-1">
+                    <label className="font-bold text-foreground">File Name</label>
+                    <Input
+                      value={crudForm.fileName}
+                      onChange={e => setCrudForm(prev => ({ ...prev, fileName: e.target.value }))}
+                      placeholder="Exam_Paper_2024.pdf"
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 pt-4 cursor-pointer font-bold text-foreground">
+                    <input
+                      type="checkbox"
+                      checked={crudForm.isApproved}
+                      onChange={e => setCrudForm(prev => ({ ...prev, isApproved: e.target.checked }))}
+                      className="w-4 h-4 rounded accent-emerald-600"
+                    />
+                    <span>Approved &amp; Published Live in Repository</span>
+                  </label>
+                </div>
+              </CardContent>
+
+              <div className="flex items-center justify-end gap-2 p-4 border-t bg-muted/20">
+                <Button type="button" variant="outline" size="sm" onClick={() => setCrudModalOpen(false)} className="text-xs font-bold h-9">
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={crudSaving} className="text-xs font-black h-9 bg-primary text-primary-foreground gap-1.5">
+                  <Check className="w-3.5 h-3.5" />
+                  {crudSaving ? "Saving..." : editingPaper ? "Save Changes" : "Create Paper"}
+                </Button>
+              </div>
+            </form>
+          </Card>
+        </div>
+      )}
     </div>
   )
 }

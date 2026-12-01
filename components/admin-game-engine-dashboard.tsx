@@ -100,10 +100,12 @@ export function AdminGameEngineDashboard() {
   const [data, setData] = useState<EngineTelemetryData | null>(null)
   const [loading, setLoading] = useState(false)
   const [isAutomated, setIsAutomated] = useState(true)
-  const [pollingInterval, setPollingInterval] = useState(2000) // 2s automated tick
+  const [pollingInterval, setPollingInterval] = useState(5000) // 5s visibility-aware tick
   const [requestFilter, setRequestFilter] = useState<"all" | "failures">("all")
   const [lastTick, setLastTick] = useState<string>("Just now")
   const [mounted, setMounted] = useState(false)
+  const lastHashRef = React.useRef<string>("")
+  const inFlightRef = React.useRef<boolean>(false)
 
   // Benchmark State
   const [benchmarking, setBenchmarking] = useState(false)
@@ -121,36 +123,78 @@ export function AdminGameEngineDashboard() {
   const [resettingWorkers, setResettingWorkers] = useState(false)
   const [resetSuccessMessage, setResetSuccessMessage] = useState<string | null>(null)
 
+  const getAdminHeaders = useCallback((): Record<string, string> => {
+    try {
+      const raw = (typeof localStorage !== "undefined" ? localStorage.getItem("aura_session") : null)
+        || (typeof sessionStorage !== "undefined" ? sessionStorage.getItem("aura_session") : null)
+      const fallbackToken = (typeof localStorage !== "undefined" ? localStorage.getItem("aura_session_token") : null)
+        || (typeof sessionStorage !== "undefined" ? sessionStorage.getItem("aura_session_token") : null)
+        || ""
+      const parsed = JSON.parse(raw || "{}")
+      const user = parsed?.user || parsed
+      const adminToken = user?.adminToken || parsed?.adminToken || parsed?.token || user?.token || fallbackToken
+      const headers: Record<string, string> = {
+        "x-session-user": encodeURIComponent(JSON.stringify(user)),
+      }
+      if (adminToken) headers["Authorization"] = `Bearer ${adminToken}`
+      return headers
+    } catch {
+      return {}
+    }
+  }, [])
+
   const fetchTelemetry = useCallback(async (silent = false) => {
+    if (inFlightRef.current) return
+    inFlightRef.current = true
     if (!silent) setLoading(true)
     try {
-      const res = await fetch("/api/admin/game-engine?admin=true", {
-        headers: { "Accept": "application/json", "Cache-Control": "no-cache" }
+      const hashParam = silent && lastHashRef.current ? `&hash=${encodeURIComponent(lastHashRef.current)}` : ""
+      const res = await fetch(`/api/admin/game-engine?admin=true${hashParam}`, {
+        headers: { "Accept": "application/json", "Cache-Control": "no-cache", ...getAdminHeaders() },
+        credentials: "include",
       })
       if (res.ok) {
-        const json: EngineTelemetryData = await res.json()
-        setData(json)
+        const json: any = await res.json()
+        if (json.unchanged) {
+          setLastTick(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }))
+          return
+        }
+        if (json.hash) lastHashRef.current = json.hash
+        setData(json as EngineTelemetryData)
         setLastTick(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }))
       }
     } catch (e) {
       console.warn("[AdminGameEngine] Telemetry poll failed:", e)
     } finally {
+      inFlightRef.current = false
       if (!silent) setLoading(false)
     }
-  }, [])
+  }, [getAdminHeaders])
 
   useEffect(() => {
     setMounted(true)
     fetchTelemetry()
   }, [fetchTelemetry])
 
-  // Automated Real-Time Ticking
+  // Automated Visibility-Aware Ticking (pauses when hidden to save bandwidth)
   useEffect(() => {
     if (!isAutomated) return
     const interval = setInterval(() => {
-      fetchTelemetry(true)
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        fetchTelemetry(true)
+      }
     }, pollingInterval)
-    return () => clearInterval(interval)
+
+    const handleVisible = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        fetchTelemetry(true)
+      }
+    }
+    window.addEventListener("visibilitychange", handleVisible)
+    return () => {
+      clearInterval(interval)
+      window.removeEventListener("visibilitychange", handleVisible)
+    }
   }, [fetchTelemetry, isAutomated, pollingInterval])
 
   // Benchmark Trigger
@@ -160,7 +204,8 @@ export function AdminGameEngineDashboard() {
     try {
       const res = await fetch("/api/admin/game-engine?admin=true", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAdminHeaders() },
+        credentials: "include",
         body: JSON.stringify({ action: "benchmark", numRequests: 1000, concurrency: 50 })
       })
       if (res.ok) {
@@ -182,7 +227,8 @@ export function AdminGameEngineDashboard() {
     try {
       const res = await fetch("/api/admin/game-engine?admin=true", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAdminHeaders() },
+        credentials: "include",
         body: JSON.stringify({ action: "reset-workers" })
       })
       if (res.ok) {
@@ -205,7 +251,8 @@ export function AdminGameEngineDashboard() {
     try {
       const res = await fetch("/api/admin/game-engine?admin=true", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAdminHeaders() },
+        credentials: "include",
         body: JSON.stringify({
           action: "query",
           mode: queryMode,
@@ -280,7 +327,7 @@ export function AdminGameEngineDashboard() {
               className="border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/20 h-8 text-xs font-bold gap-1.5"
             >
               {isAutomated ? <Pause className="w-3.5 h-3.5 text-amber-400" /> : <Play className="w-3.5 h-3.5 text-emerald-400" />}
-              {isAutomated ? "Pause Auto-Sync (2s)" : "Resume Auto-Sync"}
+              {isAutomated ? "Pause Auto-Sync (5s)" : "Resume Auto-Sync"}
             </Button>
 
             <Button
@@ -572,12 +619,12 @@ export function AdminGameEngineDashboard() {
                 <p className="text-xs">All concurrent requests are returning status 200 OK within target SLA (&lt;1.0ms).</p>
               </div>
             ) : (
-              filteredRequests.map(req => {
+              filteredRequests.map((req, idx) => {
                 const isFail = req.status >= 400
 
                 return (
                   <div
-                    key={req.id}
+                    key={`${req.id || 'req'}-${idx}`}
                     className={`p-3.5 sm:p-4 flex items-center justify-between gap-4 transition-colors ${
                       isFail ? "bg-rose-500/5 hover:bg-rose-500/10" : "hover:bg-muted/10"
                     }`}

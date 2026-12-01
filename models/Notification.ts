@@ -14,7 +14,7 @@ const NotificationSchema = new mongoose.Schema(
     category: {
       type: String,
       default: 'message',
-      enum: ['message', 'direct_message', 'study_invite', 'battle_challenge', 'achievement', 'General', 'system'],
+      enum: ['friend_request', 'message', 'direct_message', 'study_invite', 'battle_challenge', 'achievement', 'General', 'system'],
     },
     priority: {
       type: String,

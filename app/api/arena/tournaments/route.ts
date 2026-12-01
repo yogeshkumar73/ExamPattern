@@ -2,7 +2,24 @@ import { NextRequest, NextResponse } from 'next/server';
 import dbConnect from '@/lib/mongodb';
 import Tournament from '@/models/Tournament';
 import User from '@/models/User';
-import { createNotification } from '@/lib/services/notificationService';
+import Notification from '@/models/Notification';
+import {
+  generateTournamentQuestions,
+  sortParticipantsForStandings,
+  settleAndRemoveTournamentRoom,
+  cleanupTournamentNotifications,
+  isBotOrGuestId,
+} from '@/lib/services/tournamentService';
+
+function sanitizeTournamentDoc(doc: any, requesterId?: string | null) {
+  const obj = doc?.toObject ? doc.toObject() : { ...doc };
+  const isHost = Boolean(requesterId && obj.createdBy === requesterId);
+  obj.hasPassword = Boolean(obj.password && String(obj.password).trim());
+  if (!isHost) {
+    delete obj.password;
+  }
+  return obj;
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -16,37 +33,75 @@ export async function GET(req: NextRequest) {
   const id = searchParams.get('id');
   const invite = searchParams.get('invite');
   const requesterId = searchParams.get('userId');
+  const knownHash = searchParams.get('hash') || '';
 
   try {
+    const now = new Date();
+
+    // Auto-remove any leftover finished, destroyed, or expired tournament rooms
+    const staleTournaments = await Tournament.find({
+      $or: [
+        { status: 'finished' },
+        { isDestroyed: true },
+        { expiresAt: { $ne: null, $lte: now } },
+      ],
+    })
+      .select('_id inviteCode')
+      .lean();
+
+    if (staleTournaments.length > 0) {
+      await Promise.all([
+        Tournament.deleteMany({ _id: { $in: staleTournaments.map((t: any) => t._id) } }).catch(() => {}),
+        ...staleTournaments.map((t: any) => cleanupTournamentNotifications(String(t._id), t.inviteCode)),
+      ]);
+    }
+
     if (invite) {
       const tournament = await Tournament.findOne({ inviteCode: invite.trim().toUpperCase() });
-      if (!tournament) return NextResponse.json({ error: 'Tournament not found with this invite code' }, { status: 404 });
-      return NextResponse.json({ tournament });
+      if (!tournament) {
+        return NextResponse.json({ error: 'Tournament not found with this invite code' }, { status: 404 });
+      }
+      return NextResponse.json({ tournament: sanitizeTournamentDoc(tournament, requesterId) });
     }
 
     if (id) {
       const tournament = await Tournament.findById(id);
-      if (!tournament) return NextResponse.json({ error: 'Tournament not found' }, { status: 404 });
-      return NextResponse.json({ tournament });
+      if (!tournament) {
+        return NextResponse.json({ error: 'Tournament not found or already completed', roomRemoved: true }, { status: 404 });
+      }
+      const sanitized = sanitizeTournamentDoc(tournament, requesterId);
+      const standings = sortParticipantsForStandings(sanitized.participants || []);
+      return NextResponse.json({ tournament: sanitized, standings });
     }
 
     const tournaments = await Tournament.find({
-      status: { $ne: 'finished' },
-      isDestroyed: { $ne: true }
-    }).sort({ createdAt: -1 });
+      status: { $in: ['open', 'active'] },
+      isDestroyed: { $ne: true },
+    })
+      .sort({ createdAt: -1 })
+      .lean();
 
-    // Format tournaments and protect password for non-hosts
-    const sanitized = tournaments.map((t: any) => {
-      const doc = t.toObject ? t.toObject() : { ...t };
-      const isHost = requesterId && doc.createdBy === requesterId;
-      doc.hasPassword = Boolean(doc.password && doc.password.trim());
-      if (!isHost) {
-        delete doc.password;
-      }
-      return doc;
-    });
+    const sanitized = tournaments.map((t: any) => sanitizeTournamentDoc(t, requesterId));
+    const stateHash = sanitized
+      .map((t: any) => {
+        const scoreSig = (t.participants || [])
+          .map((p: any) => `${p.userId}:${p.score || 0}:${p.finished ? 1 : 0}`)
+          .join('|');
+        return `${t._id}:${t.status}:${t.participants?.length || 0}:${scoreSig}`;
+      })
+      .join(';');
 
-    return NextResponse.json({ tournaments: sanitized });
+    if (knownHash && knownHash === stateHash) {
+      return NextResponse.json(
+        { success: true, unchanged: true, hash: stateHash },
+        { headers: { 'Cache-Control': 'private, no-store' } }
+      );
+    }
+
+    return NextResponse.json(
+      { success: true, tournaments: sanitized, hash: stateHash },
+      { headers: { 'Cache-Control': 'private, no-store' } }
+    );
   } catch (err: any) {
     console.error('GET /api/arena/tournaments error:', err);
     return NextResponse.json({ error: err.message }, { status: 500 });
@@ -89,6 +144,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Action is required' }, { status: 400 });
     }
 
+    // ── 1. CREATE TOURNAMENT & BROADCAST TO ALL STUDENTS ─────────────────
     if (action === 'create') {
       if (!name || !mode) {
         return NextResponse.json({ error: 'Name and game mode are required' }, { status: 400 });
@@ -99,22 +155,26 @@ export async function POST(req: NextRequest) {
 
       try {
         const pool = Number(prizePool || prizeXP || 1000);
-        const eventStartTime = scheduledStartTime ? new Date(scheduledStartTime) : (startTime ? new Date(startTime) : new Date());
+        const eventStartTime = scheduledStartTime
+          ? new Date(scheduledStartTime)
+          : startTime
+          ? new Date(startTime)
+          : new Date();
         const generatedCode = `TRN-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
         const isPrivateFlag = Boolean(body.isPrivate);
-        const hasPwd = Boolean(isPrivateFlag && password && password.trim());
+        const hasPwd = Boolean(isPrivateFlag && password && String(password).trim());
         const durationSec = Number(matchDuration) || 300;
         const expHours = Number(expiryHours) || 24;
         const calculatedExpiresAt = expiresAt ? new Date(expiresAt) : new Date(Date.now() + expHours * 3600 * 1000);
-        const qCount = Number(questionsPerMatch) || 10;
+        const qCount = Math.max(3, Math.min(25, Number(questionsPerMatch) || 10));
 
-        const firstPrizeCoins = Number(body.firstPrizeCoins) || Math.floor(pool * 0.6 / 5) || 200;
+        const firstPrizeCoins = Number(body.firstPrizeCoins) || Math.floor((pool * 0.6) / 5) || 200;
         const firstPrizeBadge = body.firstPrizeBadge || '👑 Tournament Grand Champion';
-        const secondPrizeCoins = Number(body.secondPrizeCoins) || Math.floor(pool * 0.3 / 5) || 100;
+        const secondPrizeCoins = Number(body.secondPrizeCoins) || Math.floor((pool * 0.3) / 5) || 100;
         const secondPrizeBadge = body.secondPrizeBadge || '🥈 Elite Runner-Up';
         const totalPrizeCoins = firstPrizeCoins + secondPrizeCoins;
 
-        // Debit host coins for prize pool
+        // Debit host coins for prize pool safely
         let hostDebited = false;
         try {
           const hostUser = await User.findById(userId);
@@ -128,12 +188,12 @@ export async function POST(req: NextRequest) {
             hostDebited = true;
           }
         } catch (hErr) {
-          console.warn("Host debit warning:", hErr);
+          console.warn('Host debit warning:', hErr);
         }
 
         let cleanTournamentName = (name || '').trim();
         if (!cleanTournamentName || cleanTournamentName.includes('@')) {
-          const modeLabel = typeof mode === 'string' ? (mode.charAt(0).toUpperCase() + mode.slice(1)) : 'Battle';
+          const modeLabel = typeof mode === 'string' ? mode.charAt(0).toUpperCase() + mode.slice(1) : 'Battle';
           cleanTournamentName = `${modeLabel} Championship`;
         }
 
@@ -143,6 +203,8 @@ export async function POST(req: NextRequest) {
         if (!['beginner', 'intermediate', 'advanced', 'expert', 'master', 'grandmaster'].includes(normalizedDifficulty)) {
           normalizedDifficulty = 'intermediate';
         }
+
+        const sharedQuestions = generateTournamentQuestions(mode || 'math', normalizedDifficulty, qCount);
 
         const tournament = await Tournament.create({
           name: cleanTournamentName,
@@ -156,7 +218,7 @@ export async function POST(req: NextRequest) {
           rules: rules || {
             timePerQuestion: 30,
             pointsPerCorrect: 100,
-            penaltyPerWrong: 0,
+            penaltyPerWrong: 25,
             allowBots: true,
             passingCutoff: 50,
             customRules: '',
@@ -173,100 +235,123 @@ export async function POST(req: NextRequest) {
           status: 'open',
           createdBy: userId,
           hostName: userName || 'Host',
-          password: hasPwd ? password.trim() : '',
+          password: hasPwd ? String(password).trim() : '',
           inviteCode: generatedCode,
           isPrivate: hasPwd,
-          participants: [{
-            userId,
-            name: userName || 'Host',
-            avatar: avatar || '',
-            seed: 1,
-            score: 0,
-          }],
+          questions: sharedQuestions,
+          resultsSettled: false,
+          participants: [
+            {
+              userId,
+              name: userName || 'Host',
+              avatar: avatar || '',
+              seed: 1,
+              score: 0,
+              correctAnswers: 0,
+              answeredCount: 0,
+              accuracy: 0,
+              finished: false,
+              joinedAt: new Date(),
+            },
+          ],
         });
 
-        // Broadcast tournament notification to ALL users
+        // Broadcast tournament invite notification once per student (non-admin, excluding host)
+        let notifiedCount = 0;
         try {
-          const Notification = (await import('@/models/Notification')).default;
-          const otherUsers = await User.find(
-            userId ? { _id: { $ne: userId } } : {},
+          const recipientUsers = await User.find(
+            {
+              ...(userId ? { _id: { $ne: userId } } : {}),
+              role: { $ne: 'admin' },
+              status: { $ne: 'Suspended' },
+            },
             '_id email name'
-          ).limit(500).lean();
+          )
+            .limit(500)
+            .lean();
 
           const isPublic = !hasPwd;
-          const notifs = otherUsers.map((u: any) => ({
-            userId: u._id.toString(),
-            recipientEmail: u.email || '',
-            recipientName: u.name || 'Student',
-            senderId: userId,
-            senderName: userName || 'Tournament Host',
-            senderPhotoUrl: avatar || '',
-            title: isPublic ? `🏆 Live Tournament: ${cleanTournamentName}` : `🔒 Private Tournament: ${cleanTournamentName}`,
-            message: isPublic
-              ? `${userName || 'Host'} hosted public tournament "${cleanTournamentName}"! Code: ${generatedCode}. Join live now without password! 1st: ${firstPrizeCoins} Coins + 👑 | 2nd: ${secondPrizeCoins} Coins + 🥈!`
-              : `${userName || 'Host'} hosted private tournament "${cleanTournamentName}"! Code: ${generatedCode}. Enter password to join! 1st: ${firstPrizeCoins} Coins | 2nd: ${secondPrizeCoins} Coins.`,
-            category: 'battle_challenge',
-            priority: 'high',
-            actionUrl: `/?step=arena&tab=tournament&tournamentId=${tournament._id}&invite=${generatedCode}&roomCode=${generatedCode}&isPublic=${isPublic}&isPrivate=${!isPublic}`,
-            isRead: false,
-            createdAt: new Date(),
-          }));
+          const actionUrl = `/?step=arena&tab=tournament&tournamentId=${tournament._id}&invite=${generatedCode}&roomCode=${generatedCode}&isPublic=${isPublic}&isPrivate=${!isPublic}`;
+          const title = isPublic
+            ? `🏆 Live Tournament: ${cleanTournamentName}`
+            : `🔒 Private Tournament: ${cleanTournamentName}`;
+          const message = isPublic
+            ? `${userName || 'Host'} hosted "${cleanTournamentName}" (${String(mode).toUpperCase()})! Code: ${generatedCode}. Click Enter Tournament to join & play live! Prizes: 1st ${firstPrizeCoins} Coins + ${pool} XP`
+            : `${userName || 'Host'} hosted private tournament "${cleanTournamentName}"! Code: ${generatedCode}. Enter password to join & play! 1st: ${firstPrizeCoins} Coins | 2nd: ${secondPrizeCoins} Coins`;
 
-          // Also include a broadcast record
-          notifs.push({
-            userId: 'all',
-            recipientEmail: '',
-            recipientName: 'All Students',
-            senderId: userId,
-            senderName: userName || 'Tournament Host',
-            senderPhotoUrl: avatar || '',
-            title: isPublic ? `🏆 Live Tournament: ${cleanTournamentName}` : `🔒 Private Tournament: ${cleanTournamentName}`,
-            message: isPublic
-              ? `${userName || 'Host'} hosted public tournament "${cleanTournamentName}"! Code: ${generatedCode}. Join live now without password! 1st: ${firstPrizeCoins} Coins + 👑 | 2nd: ${secondPrizeCoins} Coins + 🥈!`
-              : `${userName || 'Host'} hosted private tournament "${cleanTournamentName}"! Code: ${generatedCode}. Enter password to join! 1st: ${firstPrizeCoins} Coins | 2nd: ${secondPrizeCoins} Coins.`,
-            category: 'battle_challenge',
-            priority: 'high',
-            actionUrl: `/?step=arena&tab=tournament&tournamentId=${tournament._id}&invite=${generatedCode}&roomCode=${generatedCode}&isPublic=${isPublic}&isPrivate=${!isPublic}`,
-            isRead: false,
-            createdAt: new Date(),
-          } as any);
-
-          if (notifs.length > 0) {
+          if (recipientUsers.length > 0) {
+            const notifs = recipientUsers.map((u: any) => ({
+              userId: u._id.toString(),
+              recipientEmail: u.email || '',
+              recipientName: u.name || 'Student',
+              senderId: userId,
+              senderName: userName || 'Tournament Host',
+              senderPhotoUrl: avatar || '',
+              title,
+              message,
+              category: 'battle_challenge',
+              priority: 'high',
+              actionUrl,
+              isRead: false,
+              createdAt: new Date(),
+            }));
             await Notification.insertMany(notifs);
+            notifiedCount = notifs.length;
+          } else {
+            await Notification.create({
+              userId: 'all',
+              recipientEmail: '',
+              recipientName: 'All Students',
+              senderId: userId,
+              senderName: userName || 'Tournament Host',
+              senderPhotoUrl: avatar || '',
+              title,
+              message,
+              category: 'battle_challenge',
+              priority: 'high',
+              actionUrl,
+              isRead: false,
+              createdAt: new Date(),
+            });
+            notifiedCount = 1;
           }
         } catch (notifErr) {
           console.error('Failed to broadcast tournament notification:', notifErr);
         }
 
-        return NextResponse.json({ success: true, tournament });
+        return NextResponse.json({
+          success: true,
+          tournament: sanitizeTournamentDoc(tournament, userId),
+          notifiedCount,
+        });
       } catch (createErr: any) {
         console.error('Tournament creation error:', createErr);
         return NextResponse.json({ error: 'Failed to create tournament: ' + createErr.message }, { status: 500 });
       }
     }
 
+    // ── 2. JOIN TOURNAMENT (PUBLIC OR PASSWORD-PROTECTED) ────────────────
     if (action === 'join') {
       if ((!tournamentId && !inviteCode) || !userId) {
         return NextResponse.json({ error: 'Tournament identifier and User ID are required' }, { status: 400 });
       }
+      if (isBotOrGuestId(userId)) {
+        return NextResponse.json({ error: 'Please sign in with a student account to join.' }, { status: 401 });
+      }
 
       try {
-        let tournament = null;
-        if (tournamentId) {
-          tournament = await Tournament.findById(tournamentId);
-        } else if (inviteCode) {
-          tournament = await Tournament.findOne({ inviteCode: inviteCode.trim().toUpperCase() });
-        }
+        const tournament = tournamentId
+          ? await Tournament.findById(tournamentId)
+          : await Tournament.findOne({ inviteCode: String(inviteCode).trim().toUpperCase() });
 
         if (!tournament) {
-          return NextResponse.json({ error: 'Tournament not found' }, { status: 404 });
+          return NextResponse.json({ error: 'Tournament not found or already completed' }, { status: 404 });
         }
 
-        if (tournament.status !== 'open') {
-          return NextResponse.json({ error: 'Tournament registration is closed' }, { status: 400 });
+        if (tournament.status === 'finished' || tournament.isDestroyed) {
+          return NextResponse.json({ error: 'This tournament has already finished' }, { status: 400 });
         }
 
-        // Verify password ONLY if tournament is private and has non-empty password, and user is not host
         const isPrivateTournament = Boolean(tournament.isPrivate && tournament.password && tournament.password.trim());
         if (isPrivateTournament && tournament.createdBy !== userId) {
           const suppliedPassword = (body.password || '').trim();
@@ -277,66 +362,62 @@ export async function POST(req: NextRequest) {
 
         const isAlreadyIn = tournament.participants.some((p: any) => p.userId === userId);
         if (isAlreadyIn) {
-          return NextResponse.json({ success: true, message: 'Already registered in this tournament', tournament });
+          return NextResponse.json({
+            success: true,
+            message: 'Already joined this tournament',
+            tournament: sanitizeTournamentDoc(tournament, userId),
+          });
         }
 
-        if (tournament.participants.length >= tournament.maxParticipants) {
+        if (tournament.status !== 'open' && tournament.participants.length >= (tournament.maxParticipants || 8)) {
+          return NextResponse.json({ error: 'Tournament room is full or already closed' }, { status: 400 });
+        }
+
+        if (tournament.participants.length >= (tournament.maxParticipants || 8)) {
           return NextResponse.json({ error: 'Tournament is already full' }, { status: 400 });
         }
 
         tournament.participants.push({
           userId,
-          name: userName || 'Anonymous',
+          name: userName || 'Student',
           avatar: avatar || '',
           seed: tournament.participants.length + 1,
           score: 0,
+          correctAnswers: 0,
+          answeredCount: 0,
+          accuracy: 0,
+          finished: false,
+          joinedAt: new Date(),
         });
 
-        // If full, start the tournament and build bracket
-        if (tournament.participants.length >= tournament.maxParticipants) {
+        // Ensure synchronized shared questions exist
+        if (!Array.isArray(tournament.questions) || tournament.questions.length === 0) {
+          tournament.questions = generateTournamentQuestions(
+            tournament.mode,
+            tournament.difficulty,
+            tournament.questionsPerMatch || 10
+          ) as any;
+        }
+
+        // Auto-activate simultaneous play as soon as room fills to maxParticipants
+        if (tournament.participants.length >= (tournament.maxParticipants || 8)) {
           tournament.status = 'active';
-          tournament.startTime = new Date();
-
-          const participants = [...tournament.participants];
-          const bracket: any[] = [];
-
-          // Generate Round 1 matches
-          for (let i = 0; i < participants.length; i += 2) {
-            bracket.push({
-              round: 1,
-              match: Math.floor(i / 2) + 1,
-              player1Id: participants[i].userId,
-              player1Name: participants[i].name,
-              player2Id: participants[i + 1]?.userId || null,
-              player2Name: participants[i + 1]?.name || null,
-              winnerId: null,
-              battleId: `battle-${Date.now()}-${i}`,
-              status: 'pending',
-            });
-          }
-
-          if (participants.length === 8) {
-            bracket.push({ round: 2, match: 1, player1Id: null, player2Id: null, winnerId: null, status: 'pending' });
-            bracket.push({ round: 2, match: 2, player1Id: null, player2Id: null, winnerId: null, status: 'pending' });
-            bracket.push({ round: 3, match: 1, player1Id: null, player2Id: null, winnerId: null, status: 'pending' });
-          } else if (participants.length === 4) {
-            bracket.push({ round: 2, match: 1, player1Id: null, player2Id: null, winnerId: null, status: 'pending' });
-          }
-
-          tournament.bracket = bracket as any;
+          if (!tournament.startTime) tournament.startTime = new Date();
         }
 
         await tournament.save();
-        return NextResponse.json({ success: true, tournament });
+        return NextResponse.json({
+          success: true,
+          tournament: sanitizeTournamentDoc(tournament, userId),
+        });
       } catch (joinErr: any) {
         console.error('Tournament join error:', joinErr);
         return NextResponse.json({ error: 'Failed to join tournament: ' + joinErr.message }, { status: 500 });
       }
     }
 
-    // Host Control: Manually start tournament early or fill empty slots with bots
+    // ── 3. START SIMULTANEOUS TOURNAMENT (OR OPTIONAL HOST BOT FILL) ────
     if (action === 'start_tournament' || action === 'fill_bots') {
-      const { tournamentId, userId } = body;
       const tournament = await Tournament.findById(tournamentId);
       if (!tournament) return NextResponse.json({ error: 'Tournament not found' }, { status: 404 });
 
@@ -344,15 +425,18 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Only the hosting user can start this tournament' }, { status: 403 });
       }
 
-      const BOT_POOL = [
-        'Pradip [AI Bot]', 'Nova [AI Bot]', 'CyberFalcon [AI Bot]', 'QuantumMind [AI Bot]',
-        'Viper [AI Bot]', 'AlphaCode [AI Bot]', 'ChromaKnight [AI Bot]', 'LogicMaster [AI Bot]',
-        'MatrixPro [AI Bot]', 'ShadowRival [AI Bot]', 'ByteStriker [AI Bot]', 'ApexPredator [AI Bot]'
-      ];
-
-      // Auto-fill remaining empty slots with AI bots if requested or if slots remain
-      if (action === 'fill_bots' || tournament.participants.length < (tournament.maxParticipants || 8)) {
-        const targetCount = tournament.maxParticipants || 8;
+      if (action === 'fill_bots') {
+        const BOT_POOL = [
+          'Pradip [AI Bot]',
+          'Nova [AI Bot]',
+          'CyberFalcon [AI Bot]',
+          'QuantumMind [AI Bot]',
+          'Viper [AI Bot]',
+          'AlphaCode [AI Bot]',
+          'ChromaKnight [AI Bot]',
+          'LogicMaster [AI Bot]',
+        ];
+        const targetCount = Math.min(8, tournament.maxParticipants || 4);
         const currentCount = tournament.participants.length;
         const needed = Math.max(0, targetCount - currentCount);
 
@@ -364,45 +448,176 @@ export async function POST(req: NextRequest) {
             avatar: `https://ui-avatars.com/api/?name=${encodeURIComponent(botName)}&background=6366f1&color=fff`,
             seed: currentCount + i + 1,
             score: 0,
+            correctAnswers: 0,
+            answeredCount: 0,
+            accuracy: 0,
+            finished: false,
+            joinedAt: new Date(),
             eliminated: false,
           });
         }
+      } else if (tournament.participants.length < 2 && tournament.rules?.allowBots) {
+        // Only add 1 fallback AI rival if host explicitly starts completely alone
+        tournament.participants.push({
+          userId: `bot-${Date.now()}-solo`,
+          name: 'Apex Rival [AI Bot]',
+          avatar: 'https://ui-avatars.com/api/?name=Apex+Rival&background=6366f1&color=fff',
+          seed: tournament.participants.length + 1,
+          score: 0,
+          correctAnswers: 0,
+          answeredCount: 0,
+          accuracy: 0,
+          finished: false,
+          joinedAt: new Date(),
+          eliminated: false,
+        });
       }
 
-      if (tournament.participants.length < 2) {
-        return NextResponse.json({ error: 'At least 2 players are required to start the tournament' }, { status: 400 });
+      if (!Array.isArray(tournament.questions) || tournament.questions.length === 0) {
+        tournament.questions = generateTournamentQuestions(
+          tournament.mode,
+          tournament.difficulty,
+          tournament.questionsPerMatch || 10
+        ) as any;
       }
 
       tournament.status = 'active';
       tournament.startTime = new Date();
-
-      const participants = [...tournament.participants];
-      const bracket: any[] = [];
-      for (let i = 0; i < participants.length; i += 2) {
-        bracket.push({
-          round: 1,
-          match: Math.floor(i / 2) + 1,
-          player1Id: participants[i].userId,
-          player1Name: participants[i].name,
-          player2Id: participants[i + 1]?.userId || null,
-          player2Name: participants[i + 1]?.name || null,
-          player1Score: 0,
-          player2Score: 0,
-          winnerId: null,
-          battleId: `battle-${Date.now()}-${i}`,
-          status: 'pending',
-        });
-      }
-      tournament.bracket = bracket as any;
       tournament.currentRound = 1;
       await tournament.save();
 
-      return NextResponse.json({ success: true, tournament });
+      return NextResponse.json({
+        success: true,
+        tournament: sanitizeTournamentDoc(tournament, userId),
+      });
     }
 
-    // Host Control: Cancel / Delete tournament
+    // ── 4. ATOMIC PER-USER SCORE SYNC (SIMULTANEOUS MULTI-USER PLAY) ────
+    if (action === 'sync_score') {
+      if (!tournamentId || !userId) {
+        return NextResponse.json({ error: 'tournamentId and userId are required' }, { status: 400 });
+      }
+
+      const safeScore = Math.max(0, Number(body.score) || 0);
+      const safeCorrect = Math.max(0, Number(body.correctAnswers) || 0);
+      const safeAnswered = Math.max(0, Number(body.answeredCount) || 0);
+      const safeAccuracy = Math.max(0, Math.min(100, Number(body.accuracy) || 0));
+
+      const updated = await Tournament.findOneAndUpdate(
+        { _id: tournamentId, 'participants.userId': userId },
+        {
+          $set: {
+            'participants.$.score': safeScore,
+            'participants.$.correctAnswers': safeCorrect,
+            'participants.$.answeredCount': safeAnswered,
+            'participants.$.accuracy': safeAccuracy,
+          },
+        },
+        { new: true }
+      ).lean();
+
+      if (!updated) {
+        return NextResponse.json(
+          { success: true, roomRemoved: true, message: 'Tournament completed and closed' },
+          { status: 200 }
+        );
+      }
+
+      const standings = sortParticipantsForStandings((updated as any).participants || []);
+      return NextResponse.json({
+        success: true,
+        standings,
+        tournament: sanitizeTournamentDoc(updated, userId),
+      });
+    }
+
+    // ── 5. FINISH PLAYER & AUTO-SETTLE + REMOVE ROOM WHEN COMPLETE ───────
+    if (action === 'finish_player' || action === 'complete_room') {
+      if (!tournamentId || !userId) {
+        return NextResponse.json({ error: 'tournamentId and userId are required' }, { status: 400 });
+      }
+
+      const safeScore = Math.max(0, Number(body.score) || 0);
+      const safeCorrect = Math.max(0, Number(body.correctAnswers) || 0);
+      const safeAnswered = Math.max(0, Number(body.answeredCount) || 0);
+      const safeAccuracy = Math.max(0, Math.min(100, Number(body.accuracy) || 0));
+      const forceComplete = Boolean(body.forceComplete);
+
+      const updated = await Tournament.findOneAndUpdate(
+        { _id: tournamentId, 'participants.userId': userId },
+        {
+          $set: {
+            'participants.$.score': safeScore,
+            'participants.$.correctAnswers': safeCorrect,
+            'participants.$.answeredCount': safeAnswered,
+            'participants.$.accuracy': safeAccuracy,
+            'participants.$.finished': true,
+            'participants.$.finishedAt': new Date(),
+          },
+        },
+        { new: true }
+      );
+
+      if (!updated) {
+        return NextResponse.json({
+          success: true,
+          roomRemoved: true,
+          alreadyRemoved: true,
+          message: 'Tournament room has completed and closed.',
+        });
+      }
+
+      // Finalize any AI bot slots fairly before checking overall completion
+      const hasBots = (updated.participants || []).some((p: any) => isBotOrGuestId(p.userId));
+      if (hasBots) {
+        let modifiedBots = false;
+        const totalQs = Number(updated.questionsPerMatch) || 10;
+        const ptsPerQ = Number(updated.rules?.pointsPerCorrect) || 100;
+        for (const p of updated.participants as any[]) {
+          if (isBotOrGuestId(p.userId) && !p.finished) {
+            const correct = Math.max(1, Math.min(totalQs, Math.floor(totalQs * (0.45 + Math.random() * 0.4))));
+            p.score = Math.max(p.score || 0, correct * ptsPerQ);
+            p.correctAnswers = correct;
+            p.answeredCount = totalQs;
+            p.accuracy = Math.round((correct / totalQs) * 100);
+            p.finished = true;
+            p.finishedAt = new Date();
+            modifiedBots = true;
+          }
+        }
+        if (modifiedBots) {
+          await updated.save();
+        }
+      }
+
+      const realParticipants = (updated.participants || []).filter((p: any) => !isBotOrGuestId(p.userId));
+      const allRealFinished = realParticipants.length === 0 || realParticipants.every((p: any) => Boolean(p.finished));
+
+      if (allRealFinished || forceComplete) {
+        const settled = await settleAndRemoveTournamentRoom(tournamentId);
+        return NextResponse.json({
+          success: true,
+          roomRemoved: settled.roomRemoved,
+          completed: true,
+          tournament: settled.tournament,
+          rankings: settled.rankings,
+          winner: settled.rankings[0] || null,
+        });
+      }
+
+      const standings = sortParticipantsForStandings(updated.participants || []);
+      return NextResponse.json({
+        success: true,
+        roomRemoved: false,
+        completed: false,
+        waitingForOthers: true,
+        standings,
+        tournament: sanitizeTournamentDoc(updated, userId),
+      });
+    }
+
+    // ── 6. HOST CANCEL / DELETE TOURNAMENT ROOM ──────────────────────────
     if (action === 'cancel_tournament' || action === 'delete_tournament') {
-      const { tournamentId, userId } = body;
       const tournament = await Tournament.findById(tournamentId);
       if (!tournament) return NextResponse.json({ error: 'Tournament not found' }, { status: 404 });
 
@@ -410,34 +625,30 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Only the hosting user can cancel this tournament' }, { status: 403 });
       }
 
-      tournament.status = 'finished';
-      tournament.isDestroyed = true;
-      tournament.destroyedAt = new Date();
-      await tournament.save();
+      const inv = tournament.inviteCode;
+      await Promise.all([
+        Tournament.findByIdAndDelete(tournamentId),
+        cleanupTournamentNotifications(String(tournamentId), inv),
+      ]);
 
-      // Automatically delete all notifications for this tournament
-      try {
-        const Notification = (await import('@/models/Notification')).default;
-        await Notification.deleteMany({
-          $or: [
-            { actionUrl: { $regex: tournamentId } },
-            { title: { $regex: tournament.name } },
-          ],
-        });
-      } catch (delErr) {
-        console.error('Failed to delete tournament notifications:', delErr);
-      }
-
-      return NextResponse.json({ success: true, message: 'Tournament cancelled and removed successfully' });
+      return NextResponse.json({
+        success: true,
+        roomRemoved: true,
+        message: 'Tournament cancelled and removed successfully',
+      });
     }
 
-    return NextResponse.json({ error: 'Invalid action. Must be create, join, start_tournament, or cancel_tournament' }, { status: 400 });
+    return NextResponse.json(
+      { error: 'Invalid action. Must be create, join, start_tournament, fill_bots, sync_score, finish_player, or cancel_tournament' },
+      { status: 400 }
+    );
   } catch (err: any) {
     console.error('POST /api/arena/tournaments error:', err);
     return NextResponse.json({ error: 'Invalid request: ' + err.message }, { status: 400 });
   }
 }
 
+// Legacy PUT handler for backward compatibility with bracket view
 export async function PUT(req: NextRequest) {
   try {
     await dbConnect();
@@ -455,13 +666,15 @@ export async function PUT(req: NextRequest) {
     }
 
     const tournament = await Tournament.findById(tournamentId);
-    if (!tournament) return NextResponse.json({ error: 'Tournament not found' }, { status: 404 });
+    if (!tournament) {
+      return NextResponse.json({ error: 'Tournament not found or already finished' }, { status: 404 });
+    }
 
-    // Find the current match
     const matchObj = tournament.bracket.find((m: any) => m.round === round && m.match === match);
-    if (!matchObj) return NextResponse.json({ error: 'Match not found' }, { status: 404 });
+    if (!matchObj) {
+      return NextResponse.json({ error: 'Match not found' }, { status: 404 });
+    }
 
-    // Update match scores and timing
     matchObj.player1Score = player1Score || 0;
     matchObj.player2Score = player2Score || 0;
     if (action === 'start' && matchObj.status === 'pending') {
@@ -474,41 +687,21 @@ export async function PUT(req: NextRequest) {
       matchObj.status = 'done';
       matchObj.endTime = new Date();
 
-      // Get player names
       const player1 = tournament.participants.find((p: any) => p.userId === matchObj.player1Id);
       const player2 = tournament.participants.find((p: any) => p.userId === matchObj.player2Id);
-      
-      matchObj.player1Name = player1?.name;
-      matchObj.player2Name = player2?.name;
-
-      // Update participant scores
-      if (player1) player1.score = (player1.score || 0) + (player1Score || 0);
-      if (player2) player2.score = (player2.score || 0) + (player2Score || 0);
-
-      // Reward match winner if not a bot
-      if (winnerId && !winnerId.startsWith('bot-')) {
-        try {
-          const winnerUser = await User.findById(winnerId);
-          if (winnerUser) {
-            const winXP = 300;
-            const winCoins = 100;
-            winnerUser.xp = (winnerUser.xp || 0) + winXP;
-            winnerUser.coins = (winnerUser.coins || 0) + winCoins;
-            winnerUser.arenaPoints = (winnerUser.arenaPoints || 0) + 50;
-            winnerUser.wins = (winnerUser.wins || 0) + 1;
-            await winnerUser.save();
-          }
-        } catch (uErr) {
-          console.error('Failed to update winner user in tournament match:', uErr);
-        }
+      if (player1) {
+        player1.score = Math.max(player1.score || 0, player1Score || 0);
+        player1.finished = true;
+      }
+      if (player2) {
+        player2.score = Math.max(player2.score || 0, player2Score || 0);
+        player2.finished = true;
       }
 
-      // Mark loser as eliminated
       const loserId = matchObj.player1Id === winnerId ? matchObj.player2Id : matchObj.player1Id;
       const loser = tournament.participants.find((p: any) => p.userId === loserId);
       if (loser) loser.eliminated = true;
 
-      // Check if round is finished
       const roundMatches = tournament.bracket.filter((m: any) => m.round === round);
       const roundFinished = roundMatches.every((m: any) => m.status === 'done');
 
@@ -517,7 +710,6 @@ export async function PUT(req: NextRequest) {
         const nextRoundMatches = tournament.bracket.filter((m: any) => m.round === nextRound);
 
         if (nextRoundMatches.length > 0) {
-          // Advance winners to next round
           for (let i = 0; i < nextRoundMatches.length; i++) {
             const m1 = roundMatches[i * 2];
             const m2 = roundMatches[i * 2 + 1];
@@ -528,92 +720,24 @@ export async function PUT(req: NextRequest) {
             }
           }
           tournament.currentRound = nextRound;
-        } else {
-          // Tournament is finished
-          tournament.status = 'finished';
-          tournament.isDestroyed = true;
-          tournament.destroyedAt = new Date();
-          tournament.winnerId = winnerId;
-          tournament.endTime = new Date();
-
-          // Clean up notifications for this finished tournament
-          try {
-            const Notification = (await import('@/models/Notification')).default;
-            await Notification.deleteMany({
-              $or: [
-                { actionUrl: { $regex: tournamentId } },
-                { title: { $regex: tournament.name } },
-              ],
-            });
-          } catch (notifErr) {
-            console.error('Failed to clean up tournament notifications on finish:', notifErr);
-          }
-
-          // Create final rankings
-          const rankings = tournament.participants
-            .sort((a: any, b: any) => (b.score || 0) - (a.score || 0))
-            .map((p: any, index: number) => ({
-              rank: index + 1,
-              userId: p.userId,
-              userName: p.name,
-              userAvatar: p.avatar,
-              finalScore: p.score || 0,
-              place: index + 1,
-            }));
-
-          tournament.rankings = rankings as any;
-
-          // Award 1st Winner Prize and 2nd Runner-Up Prize
-          const firstCoins = tournament.firstPrizeCoins || 200;
-          const firstBadge = tournament.firstPrizeBadge || '👑 Tournament Grand Champion';
-          const secondCoins = tournament.secondPrizeCoins || 100;
-          const secondBadge = tournament.secondPrizeBadge || '🥈 Elite Runner-Up';
-
-          // 1st Winner Award
-          if (rankings[0] && !rankings[0].userId?.startsWith('bot-')) {
-            try {
-              const winnerUser = await User.findById(rankings[0].userId);
-              if (winnerUser) {
-                winnerUser.coins = (winnerUser.coins || 0) + firstCoins;
-                winnerUser.xp = (winnerUser.xp || 0) + (tournament.prizeXP || 1000);
-                winnerUser.wins = (winnerUser.wins || 0) + 1;
-                if (!winnerUser.badges) winnerUser.badges = [];
-                if (!winnerUser.badges.includes(firstBadge)) winnerUser.badges.push(firstBadge);
-                if (!winnerUser.badges.includes('👑')) winnerUser.badges.push('👑');
-                await winnerUser.save();
-              }
-            } catch (wErr) {
-              console.error('Failed to award 1st prize:', wErr);
-            }
-          }
-
-          // 2nd Runner-Up Award
-          if (rankings[1] && !rankings[1].userId?.startsWith('bot-')) {
-            try {
-              const runnerUpUser = await User.findById(rankings[1].userId);
-              if (runnerUpUser) {
-                runnerUpUser.coins = (runnerUpUser.coins || 0) + secondCoins;
-                runnerUpUser.xp = (runnerUpUser.xp || 0) + Math.floor((tournament.prizeXP || 1000) * 0.5);
-                if (!runnerUpUser.badges) runnerUpUser.badges = [];
-                if (!runnerUpUser.badges.includes(secondBadge)) runnerUpUser.badges.push(secondBadge);
-                if (!runnerUpUser.badges.includes('🥈')) runnerUpUser.badges.push('🥈');
-                await runnerUpUser.save();
-              }
-            } catch (rErr) {
-              console.error('Failed to award 2nd prize:', rErr);
-            }
-          }
-
-          tournament.winnerId = rankings[0]?.userId || null;
-          tournament.winnerName = rankings[0]?.userName || null;
-          tournament.runnerUpId = rankings[1]?.userId || null;
-          tournament.runnerUpName = rankings[1]?.userName || null;
+          await tournament.save();
+          return NextResponse.json({ success: true, tournament: sanitizeTournamentDoc(tournament) });
         }
+
+        await tournament.save();
+        const settled = await settleAndRemoveTournamentRoom(tournamentId);
+        return NextResponse.json({
+          success: true,
+          roomRemoved: settled.roomRemoved,
+          completed: true,
+          tournament: settled.tournament,
+          rankings: settled.rankings,
+        });
       }
     }
 
     await tournament.save();
-    return NextResponse.json({ success: true, tournament });
+    return NextResponse.json({ success: true, tournament: sanitizeTournamentDoc(tournament) });
   } catch (err: any) {
     console.error('PUT /api/arena/tournaments error:', err);
     return NextResponse.json({ error: err.message }, { status: 500 });

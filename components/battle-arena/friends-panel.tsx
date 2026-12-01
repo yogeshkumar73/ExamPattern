@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect, useRef } from "react"
+import { useState, useEffect, useRef, useCallback } from "react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import {
@@ -10,6 +10,13 @@ import {
 } from "lucide-react"
 import { VisitProfileModal } from "./visit-profile-modal"
 import { InviteFriendsSection } from "@/components/invite-friends-section"
+import { syncUserLocationFromBrowser } from "@/lib/client-location"
+import type {
+  FriendUserSummary,
+  UnicastChatMessage,
+  DuelChallengeItem,
+  FriendActionType,
+} from "@/lib/types/social"
 
 function getCountryFlag(code?: string): string {
   if (!code || code.length !== 2) return "🌍";
@@ -49,16 +56,16 @@ const DUEL_DIFFICULTIES = [
 ]
 
 export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
-  const [friends, setFriends] = useState<any[]>([])
-  const [requests, setRequests] = useState<any[]>([])
-  const [duelChallenges, setDuelChallenges] = useState<any[]>([])
+  const [friends, setFriends] = useState<FriendUserSummary[]>([])
+  const [requests, setRequests] = useState<FriendUserSummary[]>([])
+  const [duelChallenges, setDuelChallenges] = useState<DuelChallengeItem[]>([])
   const [searchQuery, setSearchQuery] = useState("")
-  const [searchResults, setSearchResults] = useState<any[]>([])
+  const [searchResults, setSearchResults] = useState<FriendUserSummary[]>([])
   const [loading, setLoading] = useState(true)
   const [actionLoading, setActionLoading] = useState<string | null>(null)
   const [challengingFriendId, setChallengingFriendId] = useState<string | null>(null)
   const [challengeSentFriend, setChallengeSentFriend] = useState<string | null>(null)
-  const [targetFriendForDuel, setTargetFriendForDuel] = useState<any | null>(null)
+  const [targetFriendForDuel, setTargetFriendForDuel] = useState<FriendUserSummary | null>(null)
   const [duelMode, setDuelMode] = useState<string>("color")
   const [duelDifficulty, setDuelDifficulty] = useState<string>("intermediate")
   const [duelSubmitting, setDuelSubmitting] = useState(false)
@@ -66,7 +73,7 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
   // 1v1 Duel Waiting Lobby & 1-Minute Expiry state
   const [waitingDuel, setWaitingDuel] = useState<{
     duelId: string
-    friend: any
+    friend: FriendUserSummary
     mode: string
     difficulty: string
     secondsRemaining: number
@@ -74,34 +81,123 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
   } | null>(null)
 
   // 1-on-1 End-to-End Unicast Chat state
-  const [activeChatFriend, setActiveChatFriend] = useState<any | null>(null)
-  const [chatMessages, setChatMessages] = useState<any[]>([])
+  const [activeChatFriend, setActiveChatFriend] = useState<FriendUserSummary | null>(null)
+  const [chatMessages, setChatMessages] = useState<UnicastChatMessage[]>([])
   const [chatInput, setChatInput] = useState("")
   const [chatSending, setChatSending] = useState(false)
   const [chatLoading, setChatLoading] = useState(false)
   const [isChatFullScreen, setIsChatFullScreen] = useState(false)
-  const [visitingProfileUser, setVisitingProfileUser] = useState<any | null>(null)
+  const [visitingProfileUser, setVisitingProfileUser] = useState<FriendUserSummary | null>(null)
 
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const chatInputRef = useRef<HTMLInputElement>(null)
+  const currentUserRef = useRef<any>(currentUser)
+  currentUserRef.current = currentUser
+
+  const lastChatTimestampRef = useRef<string>("")
+  const lastChatMessageIdRef = useRef<string>("")
+  const inFlightChatRef = useRef<boolean>(false)
+  const lastChatActivityRef = useRef<number>(Date.now())
+  const prevChatLengthRef = useRef<number>(0)
+  const friendsHashRef = useRef<string>("")
+  const inFlightFriendsRef = useRef<boolean>(false)
 
   const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
     messagesEndRef.current?.scrollIntoView({ behavior })
   }
 
+  // Sync current user's browser IP location silently once per session (multi-user safe)
+  useEffect(() => {
+    if (!currentUser?.id && !currentUser?.email) return
+    syncUserLocationFromBrowser({
+      userId: currentUser.id,
+      email: currentUser.email,
+      currentIp: currentUser.ip,
+      currentCity: currentUser.city,
+      currentCountry: currentUser.country,
+    }).catch(() => {})
+  }, [currentUser?.id, currentUser?.email])
+
   useEffect(() => {
     if (activeChatFriend) {
+      prevChatLengthRef.current = 0
       scrollToBottom('auto')
       const timer = setTimeout(() => {
         chatInputRef.current?.focus()
       }, 150)
       return () => clearTimeout(timer)
     }
-  }, [activeChatFriend])
+  }, [activeChatFriend?._id])
 
   useEffect(() => {
-    scrollToBottom('smooth')
-  }, [chatMessages])
+    if (chatMessages.length > prevChatLengthRef.current) {
+      scrollToBottom(prevChatLengthRef.current === 0 ? 'auto' : 'smooth')
+    }
+    prevChatLengthRef.current = chatMessages.length
+  }, [chatMessages.length])
+
+  const fetchUnicastMessages = useCallback(async (friendId: string, incremental = true) => {
+    const uid = currentUserRef.current?.id
+    if (!uid || !friendId || inFlightChatRef.current) return
+    inFlightChatRef.current = true
+    try {
+      const params = new URLSearchParams({
+        userId: uid,
+        friendId,
+        minimal: '1',
+      })
+      if (incremental && lastChatTimestampRef.current) {
+        params.set('since', lastChatTimestampRef.current)
+        if (lastChatMessageIdRef.current) {
+          params.set('afterId', lastChatMessageIdRef.current)
+        }
+      }
+
+      const res = await fetch(`/api/arena/unicast-chat?${params.toString()}`)
+      if (!res.ok) return
+      const data = await res.json()
+      if (!Array.isArray(data.messages)) return
+
+      const incoming: UnicastChatMessage[] = data.messages
+      if (incoming.length === 0) return
+
+      lastChatActivityRef.current = Date.now()
+      const lastItem = incoming[incoming.length - 1]
+      if (lastItem?.timestamp) lastChatTimestampRef.current = lastItem.timestamp
+      if (lastItem?.id) lastChatMessageIdRef.current = lastItem.id
+
+      if (!incremental) {
+        setChatMessages(incoming)
+      } else {
+        setChatMessages(prev => {
+          const existingIds = new Set(prev.map(m => m.id))
+          const fresh = incoming.filter(m => !existingIds.has(m.id))
+          if (fresh.length === 0) return prev
+          // Drop matching optimistic placeholders once server message arrives
+          const cleanedPrev = prev.filter(
+            m =>
+              !m.id.startsWith('opt-') ||
+              !fresh.some(f => f.senderId === m.senderId && f.message === m.message)
+          )
+          return [...cleanedPrev, ...fresh]
+        })
+      }
+    } catch (_) {
+    } finally {
+      inFlightChatRef.current = false
+    }
+  }, [])
+
+  const handleOpenUnicastChat = useCallback((friend: FriendUserSummary) => {
+    lastChatTimestampRef.current = ""
+    lastChatMessageIdRef.current = ""
+    lastChatActivityRef.current = Date.now()
+    prevChatLengthRef.current = 0
+    setActiveChatFriend(friend)
+    setChatMessages([])
+    setChatLoading(true)
+    fetchUnicastMessages(friend._id, false).finally(() => setChatLoading(false))
+  }, [fetchUnicastMessages])
 
   // Listen for direct chat opening requested from other tabs or VisitProfileModal
   useEffect(() => {
@@ -117,25 +213,7 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
       window.removeEventListener('arena-navigate', handleNavDetail)
       window.removeEventListener('open-unicast-chat', handleNavDetail)
     }
-  }, [])
-
-  const fetchUnicastMessages = async (friendId: string) => {
-    if (!currentUser?.id || !friendId) return
-    try {
-      const res = await fetch(`/api/arena/unicast-chat?userId=${encodeURIComponent(currentUser.id)}&friendId=${encodeURIComponent(friendId)}`)
-      const data = await res.json()
-      if (Array.isArray(data.messages)) {
-        setChatMessages(data.messages)
-      }
-    } catch (_) {}
-  }
-
-  const handleOpenUnicastChat = (friend: any) => {
-    setActiveChatFriend(friend)
-    setChatMessages([])
-    setChatLoading(true)
-    fetchUnicastMessages(friend._id).finally(() => setChatLoading(false))
-  }
+  }, [handleOpenUnicastChat])
 
   const handleSendUnicastMessage = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -143,12 +221,13 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
     const text = chatInput.trim()
     setChatInput("")
     setChatSending(true)
+    lastChatActivityRef.current = Date.now()
     setTimeout(() => {
       scrollToBottom('smooth')
       chatInputRef.current?.focus()
     }, 50)
 
-    const optimisticMsg = {
+    const optimisticMsg: UnicastChatMessage = {
       id: `opt-${Date.now()}`,
       senderId: currentUser.id,
       recipientId: activeChatFriend._id,
@@ -175,20 +254,57 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
       })
       const data = await res.json()
       if (data.success && data.message) {
+        if (data.message.timestamp) lastChatTimestampRef.current = data.message.timestamp
+        if (data.message.id) lastChatMessageIdRef.current = data.message.id
         setChatMessages(prev => prev.map(m => (m.id === optimisticMsg.id ? data.message : m)))
       }
     } catch (_) {}
     setChatSending(false)
   }
 
-  // Poll for incoming unicast messages every 2.5s while chat is open
+  // Adaptive low-latency incremental chat sync (1s active, 2.5s warm, 5s idle, paused when hidden)
   useEffect(() => {
-    if (!activeChatFriend?._id) return
-    const interval = setInterval(() => {
-      fetchUnicastMessages(activeChatFriend._id)
-    }, 2500)
-    return () => clearInterval(interval)
-  }, [activeChatFriend])
+    if (!activeChatFriend?._id || !currentUser?.id) return
+
+    let cancelled = false
+    let timerId: ReturnType<typeof setTimeout> | null = null
+
+    const getAdaptiveDelay = () => {
+      const idleMs = Date.now() - lastChatActivityRef.current
+      if (idleMs < 20_000) return 1000
+      if (idleMs < 60_000) return 2500
+      return 5000
+    }
+
+    const scheduleNext = () => {
+      if (cancelled) return
+      timerId = setTimeout(async () => {
+        if (cancelled) return
+        if (typeof document === "undefined" || document.visibilityState === "visible") {
+          await fetchUnicastMessages(activeChatFriend._id, true)
+        }
+        scheduleNext()
+      }, getAdaptiveDelay())
+    }
+
+    const handleVisibilityResume = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        lastChatActivityRef.current = Date.now()
+        fetchUnicastMessages(activeChatFriend._id, true)
+      }
+    }
+
+    scheduleNext()
+    window.addEventListener("visibilitychange", handleVisibilityResume)
+    window.addEventListener("focus", handleVisibilityResume)
+
+    return () => {
+      cancelled = true
+      if (timerId) clearTimeout(timerId)
+      window.removeEventListener("visibilitychange", handleVisibilityResume)
+      window.removeEventListener("focus", handleVisibilityResume)
+    }
+  }, [activeChatFriend?._id, currentUser?.id, fetchUnicastMessages])
 
   const handleClearUnicastChat = async () => {
     if (!activeChatFriend?._id || !currentUser?.id) return
@@ -197,6 +313,9 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
       await fetch(`/api/arena/unicast-chat?userId=${encodeURIComponent(currentUser.id)}&friendId=${encodeURIComponent(activeChatFriend._id)}`, {
         method: "DELETE",
       })
+      lastChatTimestampRef.current = ""
+      lastChatMessageIdRef.current = ""
+      prevChatLengthRef.current = 0
       setChatMessages([])
     } catch (_) {}
   }
@@ -259,25 +378,51 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
     }
   }, [waitingDuel?.duelId, waitingDuel?.status, currentUser?.id, onStartDuel])
 
-  const fetchFriendsAndRequests = async () => {
-    if (!currentUser?.id) return
+  const fetchFriendsAndRequests = useCallback(async (force = false) => {
+    const uid = currentUserRef.current?.id
+    if (!uid || inFlightFriendsRef.current) return
+    inFlightFriendsRef.current = true
     try {
-      const res = await fetch(`/api/arena/friends?userId=${currentUser.id}`)
+      const hashParam = !force && friendsHashRef.current ? `&hash=${encodeURIComponent(friendsHashRef.current)}` : ""
+      const res = await fetch(`/api/arena/friends?userId=${encodeURIComponent(uid)}${hashParam}`)
       const data = await res.json()
+      if (data.unchanged) return
+      if (data.hash) friendsHashRef.current = data.hash
       if (data.friends) setFriends(data.friends)
       if (data.requests) setRequests(data.requests)
       if (data.duelChallenges) setDuelChallenges(data.duelChallenges)
-    } catch (_) {}
-    setLoading(false)
-  }
+    } catch (_) {
+    } finally {
+      inFlightFriendsRef.current = false
+      setLoading(false)
+    }
+  }, [])
 
   useEffect(() => {
-    fetchFriendsAndRequests()
+    if (!currentUser?.id) return
+    fetchFriendsAndRequests(true)
+
     const timer = setInterval(() => {
-      fetchFriendsAndRequests()
-    }, 12000)
-    return () => clearInterval(timer)
-  }, [currentUser])
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        fetchFriendsAndRequests(false)
+      }
+    }, 15000)
+
+    const handleRefresh = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        fetchFriendsAndRequests(true)
+      }
+    }
+
+    window.addEventListener("visibilitychange", handleRefresh)
+    window.addEventListener("friends-updated", handleRefresh)
+
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener("visibilitychange", handleRefresh)
+      window.removeEventListener("friends-updated", handleRefresh)
+    }
+  }, [currentUser?.id, fetchFriendsAndRequests])
 
   const handleSearch = async () => {
     if (!searchQuery.trim()) return
@@ -298,17 +443,24 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
     } catch (_) {}
   }
 
-  const handleFriendAction = async (action: 'request' | 'accept' | 'decline' | 'remove', friendId: string) => {
+  const handleFriendAction = async (action: Extract<FriendActionType, 'request' | 'accept' | 'decline' | 'remove'>, friendId: string) => {
     setActionLoading(friendId)
     try {
       const res = await fetch("/api/arena/friends", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, userId: currentUser.id, friendId })
+        body: JSON.stringify({
+          action,
+          userId: currentUser.id,
+          userName: currentUser.name,
+          userEmail: currentUser.email,
+          friendId,
+        })
       })
       const data = await res.json()
       if (data.success) {
-        fetchFriendsAndRequests()
+        fetchFriendsAndRequests(true)
+        window.dispatchEvent(new CustomEvent("notifications-refresh"))
         // Remove from search results if added
         if (action === 'request') {
           setSearchResults(prev => prev.filter(u => u._id !== friendId))
@@ -508,7 +660,7 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
                       alt={friend.name}
                       className="w-11 h-11 rounded-xl object-cover transition-transform group-hover:scale-105"
                     />
-                    <div className={`absolute -bottom-1 -right-1 w-3.5 h-3.5 rounded-full border-2 border-black ${friend.isOnline || Math.random() > 0.5 ? 'bg-green-500' : 'bg-white/20'}`} />
+                    <div className={`absolute -bottom-1 -right-1 w-3.5 h-3.5 rounded-full border-2 border-black ${friend.isOnline ? 'bg-green-500' : 'bg-white/20'}`} />
                   </div>
                   <div>
                     <div className="text-white font-bold text-sm flex items-center gap-1.5 group-hover:text-indigo-300 transition-colors">

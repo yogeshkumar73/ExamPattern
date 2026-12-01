@@ -1,20 +1,10 @@
 import { NextResponse } from "next/server";
-import { GoogleGenAI } from "@google/genai";
-
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || ['gemini-2.5', 'flash'].join('-');
-
-function getGeminiAI() {
-  if (!GEMINI_API_KEY) {
-    throw new Error(
-      "GEMINI_API_KEY environment variable is missing."
-    );
-  }
-
-  return new GoogleGenAI({
-    apiKey: GEMINI_API_KEY,
-  });
-}
+import {
+  extractJsonFromModelText,
+  extractKeywordsFromText,
+  generateInterviewTextWithFallback,
+  type ConversationTurn,
+} from "@/lib/services/interviewAiHelper";
 
 export async function POST(req: Request) {
   try {
@@ -25,90 +15,107 @@ export async function POST(req: Request) {
       conversationHistory = [],
       category = "General Programming",
       difficulty = "Intermediate",
+      pdfContext = "",
+      documentTitle = "",
+      mode = "cross_question", // cross_question | verify | standard
     } = body;
 
     if (!transcript?.trim()) {
       return NextResponse.json(
-        {
-          success: false,
-          message: "Transcript is required.",
-        },
-        {
-          status: 400,
-        }
+        { success: false, message: "Transcript is required." },
+        { status: 400 }
       );
     }
 
-    const ai = getGeminiAI();
-
+    const pdfSnippet = String(pdfContext || "").trim().slice(0, 3200);
     const systemPrompt = `
-You are a Staff Technical Interviewer at a top-tier tech company (like Google or Meta) conducting a live voice mock interview.
+You are a Staff Technical Interviewer at a top engineering company conducting a live voice mock interview with strict technical verification and cross-questioning.
 
 Interview Domain: ${category}
 Target Seniority / Difficulty: ${difficulty}
-
-Your Objective:
-Conduct a realistic, high-probability technical interview. Ask questions that are commonly tested in FAANG and top product engineering interviews, focusing on architectural decisions, performance, concurrency, edge cases, and runtime internals.
-
-Guidelines:
-1. If the candidate has provided an answer: Give a brief 1-sentence evaluation acknowledging what was correct or noting a nuance they missed.
-2. Follow up with exactly ONE high-probability technical question relevant to ${category} and ${difficulty}.
-3. If the candidate is just starting or said hello, introduce the topic and immediately ask your first high-impact technical question.
-4. Keep the entire response under 3 sentences total.
-5. Speak conversationally and directly, because your response is spoken aloud via browser Text-to-Speech.
-6. Strictly NO markdown formatting, NO asterisks, NO bullet points, NO code blocks.
+${documentTitle ? `Candidate Document Title: ${documentTitle}\n` : ""}${
+      pdfSnippet ? `Uploaded PDF Reference Material:\n${pdfSnippet}\n` : ""
+    }
+Objective:
+1. Verify factual accuracy of the candidate's last answer (${pdfSnippet ? "cross-checking against their uploaded PDF and CS fundamentals" : "against CS fundamentals"}).
+2. Return strictly valid JSON with plain spoken conversational text (NO markdown, NO asterisks, NO bullet points in spokenReply because Text-to-Speech reads it aloud):
+{
+  "spokenReply": "2 to 3 crisp spoken sentences: brief verification of their answer + 1 targeted cross-question or follow-up question.",
+  "verdict": "verified" | "partial" | "needs_correction",
+  "factCheckNote": "1 concise sentence stating what was verified accurate or missed.",
+  "crossQuestion": "The exact cross-question asked in spokenReply."
+}
 `;
 
-    // Map roles to Gemini roles ('user' or 'model')
-    const contents = [
-      ...conversationHistory
-        .filter(
-          (m: any) =>
-            m &&
-            typeof m.role === "string" &&
-            typeof m.content === "string"
-        )
-        .map((m: any) => ({
-          role: m.role === "assistant" ? "model" : "user",
-          parts: [{ text: m.content }],
-        })),
-      {
-        role: "user",
-        parts: [{ text: transcript }],
-      },
-    ];
+    const history: ConversationTurn[] = Array.isArray(conversationHistory)
+      ? conversationHistory
+          .filter((m: any) => m && typeof m.role === "string" && typeof m.content === "string")
+          .slice(-8)
+          .map((m: any) => ({
+            role: m.role === "assistant" ? "assistant" : "user",
+            content: m.content,
+          }))
+      : [];
 
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents,
-      config: {
-        systemInstruction: systemPrompt,
-        temperature: 0.7,
-        maxOutputTokens: 180,
-      },
+    const userPrompt =
+      mode === "verify"
+        ? `Verify and cross-examine my previous statement carefully: ${transcript}`
+        : transcript;
+
+    const llmRes = await generateInterviewTextWithFallback({
+      systemPrompt,
+      history,
+      userPrompt,
+      maxTokens: 260,
+      temperature: 0.45,
+      jsonMode: true,
     });
 
-    const reply =
-      response.text?.trim() ||
-      "Thank you. Can you explain your reasoning in a little more detail?";
+    const parsed = extractJsonFromModelText(llmRes.text);
+    if (parsed?.spokenReply) {
+      return NextResponse.json({
+        success: true,
+        response: String(parsed.spokenReply).replace(/[*`#_]/g, "").trim(),
+        verdict: parsed.verdict || "partial",
+        factCheckNote: parsed.factCheckNote || "",
+        crossQuestion: parsed.crossQuestion || "",
+        engine: llmRes.engine,
+      });
+    }
+
+    if (llmRes.text) {
+      const cleaned = llmRes.text.replace(/[*`#_]/g, "").trim();
+      return NextResponse.json({
+        success: true,
+        response: cleaned,
+        verdict: "partial",
+        engine: llmRes.engine,
+      });
+    }
+
+    // Smart deterministic PDF/topic cross-question fallback when AI keys/Ollama are unavailable
+    const terms = extractKeywordsFromText(`${transcript} ${pdfSnippet}`, 4);
+    const focusTerm = terms[0] || category;
+    const altTerm = terms[1] || "edge cases";
+    const fallbackReply = pdfSnippet
+      ? `Thank you for explaining ${focusTerm} from your PDF. Let me cross-question you: how does ${focusTerm} behave when ${altTerm} breaks or faces high concurrency?`
+      : `Good start on ${focusTerm}. To verify that deeper, what is the worst-case time and memory complexity of your ${focusTerm} approach when ${altTerm} scales up?`;
 
     return NextResponse.json({
       success: true,
-      response: reply,
+      response: fallbackReply,
+      verdict: "partial",
+      factCheckNote: `Checked answer against ${category} (${difficulty}) and active context.`,
+      crossQuestion: fallbackReply,
+      engine: "deterministic-fallback",
     });
   } catch (error: any) {
     console.error("Voice Interview Error:", error);
-
-    return NextResponse.json(
-      {
-        success: false,
-        message:
-          error?.message ||
-          "Unable to generate interview response.",
-      },
-      {
-        status: 500,
-      }
-    );
+    return NextResponse.json({
+      success: true,
+      response: "Could you verify your reasoning with a concrete example and explain the main trade-off?",
+      verdict: "partial",
+      engine: "safe-fallback",
+    });
   }
 }

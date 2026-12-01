@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useEffect } from "react"
+import { syncUserLocationFromBrowser } from "@/lib/client-location"
 import { Zap, Trophy, Target, Flame, Shield, Star, TrendingUp, Code2, Brain, Calculator, BookOpen, Award } from "lucide-react"
 
 const RANK_ICONS: Record<string, string> = {
@@ -64,12 +65,21 @@ export function ArenaProfile({ user, onRefresh }: ArenaProfileProps) {
 
   useEffect(() => {
     const uid = user?.id || user?._id
-    const query = uid ? `?userId=${encodeURIComponent(uid)}` : ""
-    fetch(`/api/user/location${query}`)
-      .then(r => r.json())
-      .then(d => { if (d && d.country) setLocation(d) })
+    if (!uid && !user?.email) return
+    let active = true
+    syncUserLocationFromBrowser({
+      userId: uid,
+      email: user?.email,
+      currentIp: user?.ip,
+      currentCity: user?.city,
+      currentCountry: user?.country,
+    })
+      .then((d) => {
+        if (active && d && d.country) setLocation(d)
+      })
       .catch(() => {})
-  }, [user?.id, user?._id])
+    return () => { active = false }
+  }, [user?.id, user?._id, user?.email, user?.ip, user?.city, user?.country])
 
   useEffect(() => {
     if (!user?.id) return
@@ -123,7 +133,7 @@ export function ArenaProfile({ user, onRefresh }: ArenaProfileProps) {
           <div className="mt-2 flex items-center justify-center gap-1.5 flex-wrap">
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-white/5 border border-white/10 text-white/80">
               <span>{location?.flag || "🌍"}</span>
-              <span>{location?.city ? `${location.city}, ` : ""}{location?.country || user.country || "India"}</span>
+              <span>{(location?.city || user.city) ? `${location?.city || user.city}, ` : ""}{location?.country || user.country || "India"}</span>
             </div>
             {user.gender && (
               <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-500/20 border border-indigo-500/30 text-indigo-300">

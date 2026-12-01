@@ -189,8 +189,9 @@ export default function AdminServicesDashboard() {
   useEffect(() => {
     if (!autoRefresh) return
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       fetchHealthData(true)
-    }, 4000)
+    }, 10000)
     return () => clearInterval(interval)
   }, [autoRefresh, fetchHealthData])
 
@@ -212,9 +213,17 @@ export default function AdminServicesDashboard() {
       const data = await res.json()
       if (res.ok && data.success) {
         setServices(data.services || [])
+        if (data.failures) setFailures(data.failures)
+        if (data.statusCodes) setStatusCodes(data.statusCodes)
+        if (data.geoDistribution) setGeoDistribution(data.geoDistribution)
         if (data.analytics) setAnalytics(data.analytics)
-        setVerificationFeedback(`✓ All ${data.verifyResult?.verifiedCount || 7} Services Checked & Working Properly (Avg Latency: ${data.analytics?.latency?.mean || 18}ms)`)
-        showToast('All platform services verified operational!', 'success')
+        const vr = data.verifyResult
+        const summaryMsg = vr
+          ? `Checked ${vr.verifiedCount} Services: ${vr.healthyCount} operational${vr.degradedCount ? `, ${vr.degradedCount} degraded` : ''}${vr.failedCount ? `, ${vr.failedCount} failed` : ''} (Avg Latency: ${data.analytics?.latency?.mean ?? 0}ms)`
+          : data.message || 'Services verified cleanly'
+        setVerificationFeedback(summaryMsg)
+        const hasIssues = Boolean(vr && (vr.failedCount > 0 || vr.degradedCount > 0))
+        showToast(summaryMsg, hasIssues ? 'info' : 'success')
       } else {
         setVerificationFeedback('⚠️ Some services reported degraded response')
         showToast(data.error || 'Verification encountered issues', 'error')
@@ -243,10 +252,17 @@ export default function AdminServicesDashboard() {
 
       const data = await res.json()
       if (data.success) {
-        showToast(data.message || `Action ${action} succeeded`, 'success')
+        const probeFailed = data.probe && data.probe.ok === false
+        showToast(data.message || `Action ${action} succeeded`, probeFailed ? 'error' : 'success')
         if (data.services) setServices(data.services)
         if (data.analytics) setAnalytics(data.analytics)
         if (data.failures !== undefined) setFailures(data.failures)
+        if (data.statusCodes) setStatusCodes(data.statusCodes)
+        if (data.geoDistribution) setGeoDistribution(data.geoDistribution)
+        if (action === 'recheck' && data.message) {
+          setVerificationFeedback(data.message)
+          setTimeout(() => setVerificationFeedback(null), 8000)
+        }
       } else {
         showToast(data.error || 'Action failed', 'error')
       }
@@ -358,7 +374,7 @@ export default function AdminServicesDashboard() {
                 }`}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${autoRefresh ? 'animate-spin' : ''}`} />
-                {autoRefresh ? 'Live Polling (4s)' : 'Polling Paused'}
+                {autoRefresh ? 'Live Polling (10s)' : 'Polling Paused'}
               </Button>
 
               <Button
@@ -401,12 +417,14 @@ export default function AdminServicesDashboard() {
             <div className="p-3.5 rounded-xl bg-white/5 border border-white/10 flex flex-col justify-between">
               <span className="text-[11px] text-white/50 font-semibold uppercase font-mono">Health Score</span>
               <div className="mt-1 flex items-baseline gap-1">
-                <span className="text-2xl sm:text-3xl font-black text-emerald-400">
-                  {analytics?.healthScore ?? 98.5}
+                <span className={`text-2xl sm:text-3xl font-black ${(analytics?.healthScore ?? 0) >= 85 ? 'text-emerald-400' : (analytics?.healthScore ?? 0) >= 60 ? 'text-amber-400' : 'text-rose-400'}`}>
+                  {analytics?.healthScore ?? 0}
                 </span>
                 <span className="text-xs text-white/40 font-mono">/ 100</span>
               </div>
-              <span className="text-[10px] text-emerald-400 font-bold mt-1">✓ Excellent Condition</span>
+              <span className="text-[10px] text-emerald-400 font-bold mt-1">
+                {(analytics?.healthScore ?? 0) >= 85 ? '✓ Healthy Condition' : (analytics?.healthScore ?? 0) >= 60 ? '⚠ Degraded Load' : '✕ Needs Attention'}
+              </span>
             </div>
 
             {/* Uptime % */}
@@ -414,10 +432,12 @@ export default function AdminServicesDashboard() {
               <span className="text-[11px] text-white/50 font-semibold uppercase font-mono">System Uptime</span>
               <div className="mt-1 flex items-baseline gap-1">
                 <span className="text-2xl sm:text-3xl font-black text-blue-400">
-                  {analytics?.uptimePct ?? 99.8}%
+                  {analytics?.uptimePct ?? 0}%
                 </span>
               </div>
-              <span className="text-[10px] text-white/40 mt-1 font-mono">Zero crashes logged</span>
+              <span className="text-[10px] text-white/40 mt-1 font-mono">
+                {failures.length === 0 ? 'Zero failures logged' : `${failures.length} failure(s) logged`}
+              </span>
             </div>
 
             {/* Live Traffic QPS */}
@@ -425,11 +445,11 @@ export default function AdminServicesDashboard() {
               <span className="text-[11px] text-white/50 font-semibold uppercase font-mono">Live Traffic</span>
               <div className="mt-1 flex items-baseline gap-1">
                 <span className="text-2xl sm:text-3xl font-black text-amber-400">
-                  {analytics?.qps ?? 48.5}
+                  {analytics?.qps ?? 0}
                 </span>
                 <span className="text-xs text-white/40 font-mono">QPS</span>
               </div>
-              <span className="text-[10px] text-white/40 mt-1 font-mono">Cap: 1,000 req/s</span>
+              <span className="text-[10px] text-white/40 mt-1 font-mono">{analytics?.totalSamplesAnalyzed ?? 0} samples</span>
             </div>
 
             {/* P95 Latency (NumPy) */}
@@ -437,23 +457,25 @@ export default function AdminServicesDashboard() {
               <span className="text-[11px] text-white/50 font-semibold uppercase font-mono">P95 Latency</span>
               <div className="mt-1 flex items-baseline gap-1">
                 <span className="text-2xl sm:text-3xl font-black text-purple-400">
-                  {analytics?.latency?.p95 ?? 18.2}
+                  {analytics?.latency?.p95 ?? 0}
                 </span>
                 <span className="text-xs text-white/40 font-mono">ms</span>
               </div>
               <span className="text-[10px] text-purple-300 mt-1 font-mono">NumPy Quantile</span>
             </div>
 
-            {/* Active Users Connected */}
+            {/* Registered / Geo Users */}
             <div className="p-3.5 rounded-xl bg-white/5 border border-white/10 flex flex-col justify-between">
-              <span className="text-[11px] text-white/50 font-semibold uppercase font-mono">Active Users</span>
+              <span className="text-[11px] text-white/50 font-semibold uppercase font-mono">Platform Users</span>
               <div className="mt-1 flex items-baseline gap-1">
                 <span className="text-2xl sm:text-3xl font-black text-cyan-400">
-                  {geoDistribution.reduce((acc, g) => acc + g.users, 0) || 207}
+                  {geoDistribution.reduce((acc, g) => acc + g.users, 0)}
                 </span>
-                <span className="text-xs text-white/40 font-mono">live</span>
+                <span className="text-xs text-white/40 font-mono">geo</span>
               </div>
-              <span className="text-[10px] text-cyan-300 mt-1 font-mono">Global Mesh Active</span>
+              <span className="text-[10px] text-cyan-300 mt-1 font-mono">
+                {geoDistribution.length > 0 ? `${geoDistribution.length} verified region(s)` : 'Awaiting GeoIP sync'}
+              </span>
             </div>
 
             {/* Services Operational */}
@@ -461,11 +483,15 @@ export default function AdminServicesDashboard() {
               <span className="text-[11px] text-white/50 font-semibold uppercase font-mono">Services Status</span>
               <div className="mt-1 flex items-baseline gap-1">
                 <span className="text-2xl sm:text-3xl font-black text-emerald-400">
-                  {services.filter(s => s.status === 'operational').length || 7}
+                  {services.filter(s => s.status === 'operational').length}
                 </span>
-                <span className="text-xs text-white/40 font-mono">/ {services.length || 7} OK</span>
+                <span className="text-xs text-white/40 font-mono">/ {services.length} OK</span>
               </div>
-              <span className="text-[10px] text-emerald-400 font-bold mt-1">100% Operational</span>
+              <span className="text-[10px] text-emerald-400 font-bold mt-1">
+                {services.length > 0
+                  ? `${Math.round((services.filter(s => s.status === 'operational').length / services.length) * 100)}% Operational`
+                  : 'Loading...'}
+              </span>
             </div>
           </div>
         </CardContent>
@@ -485,13 +511,13 @@ export default function AdminServicesDashboard() {
           </div>
           <div className="flex items-center gap-2">
             <Badge className="bg-emerald-500/10 text-emerald-400 border-emerald-500/30 text-xs font-mono font-bold">
-              {services.length || 7} Services Monitored
+              {services.length} Real Services Monitored
             </Badge>
           </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {services.map((svc) => (
+          {services.map((svc: any) => (
             <Card
               key={svc.id}
               className="border border-white/10 bg-gray-900/80 hover:border-white/20 transition-all flex flex-col justify-between shadow-xl"
@@ -509,6 +535,13 @@ export default function AdminServicesDashboard() {
                   {svc.description}
                 </p>
 
+                {svc.details && (
+                  <div className="text-[11px] font-mono px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/5 text-white/75 truncate" title={svc.details}>
+                    Probe: {svc.details}
+                    {svc.lastVerifiedAt ? ` • ${new Date(svc.lastVerifiedAt).toLocaleTimeString()}` : ''}
+                  </div>
+                )}
+
                 {/* Health Metrics Bar */}
                 <div className="grid grid-cols-3 gap-2 py-2.5 px-3 rounded-xl bg-white/5 border border-white/5 text-center">
                   <div>
@@ -517,7 +550,9 @@ export default function AdminServicesDashboard() {
                   </div>
                   <div>
                     <div className="text-[9px] text-white/40 uppercase font-mono">Ping</div>
-                    <div className="text-xs font-black text-emerald-400 font-mono mt-0.5">{svc.lastPingMs} ms</div>
+                    <div className={`text-xs font-black font-mono mt-0.5 ${svc.status === 'operational' ? 'text-emerald-400' : svc.status === 'degraded' ? 'text-amber-400' : 'text-rose-400'}`}>
+                      {svc.lastPingMs} ms
+                    </div>
                   </div>
                   <div>
                     <div className="text-[9px] text-white/40 uppercase font-mono">Memory</div>
@@ -553,12 +588,13 @@ export default function AdminServicesDashboard() {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => executeControlAction('verify-all', svc.id)}
+                    onClick={() => executeControlAction('recheck', svc.id)}
                     disabled={Boolean(actionLoading)}
-                    className="h-7 border-white/10 bg-white/5 hover:bg-white/10 text-white text-[11px] font-bold px-2.5 rounded-lg"
-                    title="Probe service ping"
+                    className="h-7 border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-[11px] font-bold px-2.5 gap-1 rounded-lg"
+                    title="Recheck this service live"
                   >
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    <RefreshCw className={`w-3 h-3 ${actionLoading === `recheck-${svc.id}` ? 'animate-spin' : ''}`} />
+                    Recheck
                   </Button>
 
                   <Button
@@ -567,7 +603,7 @@ export default function AdminServicesDashboard() {
                     onClick={() => executeControlAction('restart', svc.id)}
                     disabled={Boolean(actionLoading)}
                     className="h-7 border-white/10 bg-white/5 hover:bg-white/10 text-white text-[11px] font-bold px-2.5 rounded-lg"
-                    title="Restart service buffers"
+                    title="Restart service buffers & re-verify"
                   >
                     <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
                   </Button>
@@ -589,7 +625,7 @@ export default function AdminServicesDashboard() {
                 HTTP Status Codes Received by Services
               </CardTitle>
               <Badge className="bg-cyan-500/10 text-cyan-300 border-cyan-500/30 text-[10px] font-mono">
-                {statusCodes?.totalRequests || 150} Total Req
+                {statusCodes?.totalRequests ?? 0} Total Req
               </Badge>
             </div>
             <CardDescription className="text-xs text-white/50">
@@ -643,11 +679,13 @@ export default function AdminServicesDashboard() {
             <div className="p-3 rounded-xl bg-emerald-500/5 border border-emerald-500/20 text-xs text-emerald-300 flex items-center justify-between font-mono">
               <span>Success Ratio (2xx):</span>
               <span className="font-black text-sm">
-                {(
-                  ((statusCodes?.totals[200] || 0) + (statusCodes?.totals[201] || 0)) /
-                  Math.max(1, statusCodes?.totalRequests || 150) *
-                  100
-                ).toFixed(1)}
+                {statusCodes?.totalRequests
+                  ? (
+                      (((statusCodes?.totals[200] || 0) + (statusCodes?.totals[201] || 0)) /
+                        Math.max(1, statusCodes.totalRequests)) *
+                      100
+                    ).toFixed(1)
+                  : '0.0'}
                 %
               </span>
             </div>
@@ -748,31 +786,31 @@ export default function AdminServicesDashboard() {
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-center">
             <div className="p-2.5 rounded-xl bg-white/5 border border-white/5">
               <div className="text-[10px] text-white/40 uppercase font-mono">Mean (μ)</div>
-              <div className="text-sm font-bold text-white mt-0.5">{analytics?.latency?.mean ?? 12.4} ms</div>
+              <div className="text-sm font-bold text-white mt-0.5">{analytics?.latency?.mean ?? 0} ms</div>
             </div>
             <div className="p-2.5 rounded-xl bg-white/5 border border-white/5">
               <div className="text-[10px] text-white/40 uppercase font-mono">Std Dev (σ)</div>
-              <div className="text-sm font-bold text-white mt-0.5">{analytics?.latency?.stdDev ?? 6.2} ms</div>
+              <div className="text-sm font-bold text-white mt-0.5">{analytics?.latency?.stdDev ?? 0} ms</div>
             </div>
             <div className="p-2.5 rounded-xl bg-white/5 border border-white/5">
               <div className="text-[10px] text-white/40 uppercase font-mono">EWMA (Pandas)</div>
-              <div className="text-sm font-bold text-indigo-300 mt-0.5">{analytics?.latency?.ewma ?? 11.8} ms</div>
+              <div className="text-sm font-bold text-indigo-300 mt-0.5">{analytics?.latency?.ewma ?? 0} ms</div>
             </div>
             <div className="p-2.5 rounded-xl bg-white/5 border border-white/5">
               <div className="text-[10px] text-white/40 uppercase font-mono">Median (P50)</div>
-              <div className="text-sm font-bold text-emerald-400 mt-0.5">{analytics?.latency?.p50 ?? 8.5} ms</div>
+              <div className="text-sm font-bold text-emerald-400 mt-0.5">{analytics?.latency?.p50 ?? 0} ms</div>
             </div>
             <div className="p-2.5 rounded-xl bg-white/5 border border-white/5">
               <div className="text-[10px] text-white/40 uppercase font-mono">P90</div>
-              <div className="text-sm font-bold text-blue-400 mt-0.5">{analytics?.latency?.p90 ?? 15.0} ms</div>
+              <div className="text-sm font-bold text-blue-400 mt-0.5">{analytics?.latency?.p90 ?? 0} ms</div>
             </div>
             <div className="p-2.5 rounded-xl bg-white/5 border border-white/5">
               <div className="text-[10px] text-white/40 uppercase font-mono">P95</div>
-              <div className="text-sm font-bold text-purple-400 mt-0.5">{analytics?.latency?.p95 ?? 18.2} ms</div>
+              <div className="text-sm font-bold text-purple-400 mt-0.5">{analytics?.latency?.p95 ?? 0} ms</div>
             </div>
             <div className="p-2.5 rounded-xl bg-white/5 border border-white/5">
               <div className="text-[10px] text-white/40 uppercase font-mono">P99 Tail</div>
-              <div className="text-sm font-bold text-amber-400 mt-0.5">{analytics?.latency?.p99 ?? 28.4} ms</div>
+              <div className="text-sm font-bold text-amber-400 mt-0.5">{analytics?.latency?.p99 ?? 0} ms</div>
             </div>
           </div>
 

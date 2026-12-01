@@ -3,10 +3,11 @@
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Trophy, Medal, Award, X, Sparkles, CheckCircle2, ShieldCheck, Flame } from "lucide-react"
+import { Trophy, Medal, Award, X, Sparkles, CheckCircle2 } from "lucide-react"
+import type { TournamentRankingEntry, TournamentRoomState } from "@/lib/types/tournament"
 
 interface TournamentResultProps {
-  tournament: any
+  tournament: TournamentRoomState | any
   onClose: () => void
   onDestroyRoom: () => void
 }
@@ -25,7 +26,24 @@ export function TournamentResult({ tournament, onClose, onDestroyRoom }: Tournam
     setDestroying(false)
   }
 
-  const rankings = tournament.rankings || []
+  const rankings: TournamentRankingEntry[] =
+    Array.isArray(tournament.rankings) && tournament.rankings.length > 0
+      ? tournament.rankings
+      : [...(tournament.participants || [])]
+          .sort((a: any, b: any) => (b.score || 0) - (a.score || 0))
+          .map((p: any, idx: number) => ({
+            rank: idx + 1,
+            place: idx + 1,
+            userId: p.userId,
+            userName: p.name || 'Student',
+            userAvatar: p.avatar || '',
+            finalScore: p.score || 0,
+            correctAnswers: p.correctAnswers || 0,
+            answeredCount: p.answeredCount || 0,
+            accuracy: p.accuracy || 0,
+            finished: Boolean(p.finished),
+          }))
+
   const firstWinner = rankings[0]
   const secondRunnerUp = rankings[1]
 
@@ -151,27 +169,29 @@ export function TournamentResult({ tournament, onClose, onDestroyRoom }: Tournam
           </div>
 
           {/* Prize Settlement Confirmation Notice */}
-          <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-2xl flex items-center justify-between text-xs text-emerald-300">
+          <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-2xl flex items-center justify-between text-xs text-emerald-300 flex-wrap gap-2">
             <span className="flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-              <span>Prize distribution verified: 1st Place credited <strong>{firstCoins} Coins</strong>; 2nd Place credited <strong>{secondCoins} Coins</strong>.</span>
+              <span>
+                Competition finalized & room automatically removed from active lobby. 1st: <strong>+{firstCoins} Coins</strong>{secondRunnerUp ? ` • 2nd: +${secondCoins} Coins` : ''}.
+              </span>
             </span>
             <Badge variant="outline" className="text-[10px] text-emerald-400 border-emerald-500/30 font-mono">
-              Debited & Settled
+              Auto-Cleaned
             </Badge>
           </div>
 
-          {/* ── COMPLETE COMPARATIVE LEADERBOARD ───────────────────────────── */}
+          {/* ── COMPLETE ALL-STUDENTS SCOREBOARD ───────────────────────────── */}
           <div className="space-y-3">
             <h3 className="text-sm font-black uppercase tracking-wider text-white flex items-center gap-2">
-              <Award className="w-4 h-4 text-purple-400" /> Complete Participant Comparison
+              <Award className="w-4 h-4 text-purple-400" /> All Competing Students Standings ({rankings.length})
             </h3>
 
             {rankings.length === 0 ? (
               <div className="text-center py-6 text-white/50 text-xs">No rankings available</div>
             ) : (
               <div className="space-y-2">
-                {rankings.map((rank: any, idx: number) => {
+                {rankings.map((rank: TournamentRankingEntry, idx: number) => {
                   const isFirst = idx === 0
                   const isSecond = idx === 1
                   const isThird = idx === 2
@@ -205,17 +225,20 @@ export function TournamentResult({ tournament, onClose, onDestroyRoom }: Tournam
                         <div className="min-w-0">
                           <div className="font-black text-white truncate flex items-center gap-1.5">
                             <span>{rank.userName}</span>
-                            {isFirst && <Badge className="bg-amber-500/20 text-amber-300 text-[9px] px-1.5 py-0 border-none">Champion</Badge>}
+                            {isFirst && <Badge className="bg-amber-500/20 text-amber-300 text-[9px] px-1.5 py-0 border-none">Winner</Badge>}
                             {isSecond && <Badge className="bg-slate-400/20 text-slate-300 text-[9px] px-1.5 py-0 border-none">Runner-Up</Badge>}
+                            {isThird && <Badge className="bg-amber-700/20 text-amber-400 text-[9px] px-1.5 py-0 border-none">3rd Place</Badge>}
                           </div>
-                          <span className="text-[10px] text-white/40 font-mono">Rank #{idx + 1}</span>
+                          <span className="text-[10px] text-white/50 font-mono">
+                            Rank #{idx + 1} • {rank.correctAnswers}/{rank.answeredCount} correct ({rank.accuracy}%)
+                          </span>
                         </div>
                       </div>
 
                       <div className="text-right flex items-center gap-4 flex-shrink-0">
                         <div>
                           <div className="font-black text-sm text-purple-300 font-mono">{rank.finalScore} PTS</div>
-                          <div className="text-[10px] text-white/40">Score</div>
+                          <div className="text-[10px] text-white/40">Final Score</div>
                         </div>
 
                         {isFirst ? (
@@ -223,7 +246,9 @@ export function TournamentResult({ tournament, onClose, onDestroyRoom }: Tournam
                         ) : isSecond ? (
                           <Badge className="bg-slate-300 text-black font-black text-[10px]">+{secondCoins} Coins</Badge>
                         ) : (
-                          <Badge variant="outline" className="text-white/40 border-white/10 text-[10px]">Completed</Badge>
+                          <Badge variant="outline" className="text-white/50 border-white/10 text-[10px]">
+                            +{rank.prizeXP || 50} XP
+                          </Badge>
                         )}
                       </div>
                     </div>
@@ -239,16 +264,18 @@ export function TournamentResult({ tournament, onClose, onDestroyRoom }: Tournam
               onClick={onClose}
               className="flex-1 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white font-bold h-11 rounded-xl text-xs shadow-lg"
             >
-              Back to Tournaments Lobby
+              Done & Return to Tournaments
             </Button>
-            <Button
-              onClick={handleDestroyRoom}
-              disabled={destroying}
-              variant="outline"
-              className="border-red-500/30 text-red-400 hover:bg-red-500/10 font-bold h-11 rounded-xl text-xs"
-            >
-              {destroying ? "Closing..." : "Close & Auto-Clean Room"}
-            </Button>
+            {!tournament.roomRemoved && (
+              <Button
+                onClick={handleDestroyRoom}
+                disabled={destroying}
+                variant="outline"
+                className="border-red-500/30 text-red-400 hover:bg-red-500/10 font-bold h-11 rounded-xl text-xs"
+              >
+                {destroying ? "Removing..." : "Remove Room"}
+              </Button>
+            )}
           </div>
         </div>
       </div>

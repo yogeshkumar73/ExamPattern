@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import dbConnect from "@/lib/mongodb";
 import User from "@/models/User";
 import { mockUsers } from "@/lib/mockDb";
-import { resolveRealLocation } from "@/lib/services/geoService";
+import { resolveRealLocation, isValidPublicIp, normalizeIp, extractBrowserIpHeader } from "@/lib/services/geoService";
 
 const HTTP2_HEADERS = {
   "x-protocol": "HTTP/2",
@@ -363,42 +363,61 @@ export async function GET(req: Request) {
           User.updateOne({ _id: user._id }, { $set: { rank: dynamicRank, arenaRank: dynamicArenaRank } }).catch(() => {});
         }
 
-        // Auto-detect and persist real IP location if not yet verified or if 7-day cycle expired
+        // Determine if visitor mode: hide sensitive information for other users
+        const isOwner = Boolean(
+          (!isVisitorParam && !requesterId && !requesterEmail) ||
+          (requesterId && String(user._id) === requesterId) ||
+          (requesterEmail && user.email === requesterEmail)
+        );
+
+        // Auto-detect and persist real IP location ONLY for the profile owner (multi-user isolation)
         let verifiedCity = user.city || "";
         let verifiedRegion = user.region || "";
         let verifiedCountry = user.country || "";
         let verifiedCountryCode = user.countryCode || "";
         let verifiedLocationFormatted = user.locationFormatted || "";
 
+        const queryBrowserIp = searchParams.get("browserIp") || extractBrowserIpHeader(req);
+        const validBrowserIp = isValidPublicIp(queryBrowserIp) ? normalizeIp(queryBrowserIp) : undefined;
+
         const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
         const isLocationExpired = !user.lastLocationUpdate || (Date.now() - new Date(user.lastLocationUpdate).getTime() > SEVEN_DAYS_MS);
-        const needsLocationUpdate = !user.isLocationVerified || !verifiedCity || !verifiedCountry || isLocationExpired;
+        const browserIpChanged = Boolean(validBrowserIp && user.ip !== validBrowserIp);
+        const wasServerPoisoned = Boolean(
+          validBrowserIp &&
+          (verifiedCity.toLowerCase() === "singapore" || verifiedCountry.toLowerCase() === "singapore")
+        );
+        const needsLocationUpdate =
+          isOwner &&
+          (!user.isLocationVerified || !verifiedCity || !verifiedCountry || isLocationExpired || browserIpChanged || wasServerPoisoned);
 
         if (needsLocationUpdate) {
           try {
-            const geo = await resolveRealLocation(req);
-            verifiedCity = geo.city || verifiedCity;
-            verifiedRegion = geo.region || verifiedRegion;
-            verifiedCountry = geo.country || verifiedCountry;
-            verifiedCountryCode = geo.countryCode || verifiedCountryCode;
-            verifiedLocationFormatted = geo.locationFormatted || verifiedLocationFormatted;
+            const geo = await resolveRealLocation(req, validBrowserIp);
+            if (geo.source !== "fallback" || !verifiedCity || !verifiedCountry) {
+              verifiedCity = geo.city || verifiedCity;
+              verifiedRegion = geo.region || verifiedRegion;
+              verifiedCountry = geo.country || verifiedCountry;
+              verifiedCountryCode = geo.countryCode || verifiedCountryCode;
+              verifiedLocationFormatted = geo.locationFormatted || verifiedLocationFormatted;
 
-            await User.updateOne(
-              { _id: user._id },
-              {
-                $set: {
-                  city: geo.city,
-                  region: geo.region,
-                  country: geo.country,
-                  countryCode: geo.countryCode,
-                  locationFormatted: geo.locationFormatted,
-                  isLocationVerified: true,
-                  ip: geo.ip,
-                  lastIp: geo.ip,
-                  lastLocationUpdate: new Date(),
-                },
-              }
-            );
+              await User.updateOne(
+                { _id: user._id },
+                {
+                  $set: {
+                    city: geo.city,
+                    region: geo.region,
+                    country: geo.country,
+                    countryCode: geo.countryCode,
+                    locationFormatted: geo.locationFormatted,
+                    isLocationVerified: geo.source !== "fallback",
+                    ip: validBrowserIp || geo.ip,
+                    lastIp: validBrowserIp || geo.ip,
+                    lastLocationUpdate: new Date(),
+                  },
+                }
+              );
+            }
           } catch (_) {}
         }
 
@@ -406,13 +425,6 @@ export async function GET(req: Request) {
         if (!verifiedCountry) verifiedCountry = "India";
         if (!verifiedCountryCode) verifiedCountryCode = "IN";
         if (!verifiedLocationFormatted) verifiedLocationFormatted = `${verifiedCity}, ${verifiedCountryCode}`;
-
-        // Determine if visitor mode: hide sensitive information for other users
-        const isOwner = Boolean(
-          (!isVisitorParam && !requesterId && !requesterEmail) ||
-          (requesterId && String(user._id) === requesterId) ||
-          (requesterEmail && user.email === requesterEmail)
-        );
 
         const totalBattles = (user.wins || 0) + (user.losses || 0);
         const winRate = totalBattles > 0 ? Number(((user.wins / totalBattles) * 100).toFixed(2)) : (user.winRate || 0);

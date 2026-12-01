@@ -1,78 +1,79 @@
-import { NextResponse } from 'next/server';
-import { GoogleGenAI } from "@google/genai";
-
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || ['gemini-2.5', 'flash'].join('-');
-
-function getGeminiAI() {
-  if (!GEMINI_API_KEY) {
-    throw new Error(
-      "GEMINI_API_KEY environment variable is missing."
-    );
-  }
-
-  return new GoogleGenAI({
-    apiKey: GEMINI_API_KEY,
-  });
-}
+import { NextResponse } from "next/server";
+import {
+  extractKeywordsFromText,
+  generateInterviewTextWithFallback,
+  type ConversationTurn,
+} from "@/lib/services/interviewAiHelper";
 
 export async function POST(req: Request) {
   try {
     const body = await req.json();
-    const { messages, category, difficulty } = body;
+    const { messages, category, difficulty, pdfContext = "", documentTitle = "" } = body;
 
-    if (!messages || !Array.isArray(messages)) {
+    if (!messages || !Array.isArray(messages) || messages.length === 0) {
       return NextResponse.json(
-        { success: false, message: 'messages array is required' },
+        { success: false, message: "messages array is required" },
         { status: 400 }
       );
     }
 
-    const ai = getGeminiAI();
+    const pdfSnippet = String(pdfContext || "").trim().slice(0, 3500);
+    const systemPrompt = `You are an expert AI Interview Coach & Technical Fact-Checker.
+${category ? `Current focus area: ${category}. ` : ""}${difficulty ? `Difficulty level: ${difficulty}. ` : ""}
+${documentTitle ? `Candidate Uploaded PDF: ${documentTitle}. ` : ""}${
+      pdfSnippet ? `\nUploaded PDF Reference Content:\n${pdfSnippet}\n` : ""
+    }
+Your role:
+- Verify candidate explanations accurately against Computer Science fundamentals${pdfSnippet ? " and the uploaded PDF" : ""}.
+- Point out any inaccuracies or missing edge cases clearly.
+- Ask 1 sharp follow-up cross-question to test deeper understanding, complexity, and real-world trade-offs.
+- Keep responses focused and actionable (3-5 concise sentences).`;
 
-    const systemPrompt = `You are an expert AI Interview Coach specializing in technical interviews. 
-You help candidates prepare for software engineering roles.
-${category ? `Current focus area: ${category}.` : ''}
-${difficulty ? `Difficulty level: ${difficulty}.` : ''}
-
-Your role is to:
-- Ask insightful technical interview questions
-- Provide detailed, constructive feedback on answers
-- Explain concepts clearly with examples
-- Encourage candidates while pointing out improvement areas
-- Follow up with deeper probing questions like a real interviewer would
-- Cover time/space complexity when relevant
-- Keep responses concise but comprehensive (2-4 sentences normally)
-
-Behave exactly like a senior engineer conducting a real interview panel.`;
-
-    // Map assistant -> model
-    const contents = messages
+    const cleanMsgs: ConversationTurn[] = messages
       .filter((m: any) => m && typeof m.role === "string" && typeof m.content === "string")
       .map((m: any) => ({
-        role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: m.content }],
+        role: m.role === "assistant" ? "assistant" : "user",
+        content: m.content,
       }));
 
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents,
-      config: {
-        systemInstruction: systemPrompt,
-        temperature: 0.7,
-        maxOutputTokens: 400,
-      },
+    const latestUserMsg = cleanMsgs[cleanMsgs.length - 1]?.content || "";
+    const history = cleanMsgs.slice(0, -1).slice(-8);
+
+    const llmRes = await generateInterviewTextWithFallback({
+      systemPrompt,
+      history,
+      userPrompt: latestUserMsg,
+      maxTokens: 420,
+      temperature: 0.55,
+      jsonMode: false,
     });
 
-    const reply = response.text?.trim() || 'Could you elaborate on that?';
+    if (llmRes.text) {
+      return NextResponse.json({
+        success: true,
+        reply: llmRes.text,
+        engine: llmRes.engine,
+      });
+    }
 
-    return NextResponse.json({ success: true, reply }, { status: 200 });
+    // Deterministic technical coach fallback
+    const keyTerms = extractKeywordsFromText(`${latestUserMsg} ${pdfSnippet}`, 4);
+    const focus = keyTerms[0] || category || "this concept";
+    const fallbackReply = pdfSnippet
+      ? `Based on your uploaded document "${documentTitle || "PDF"}" and your point on **${focus}**: verify whether you have covered constraints, failure handling, and complexity. Cross-question: how would you test and validate **${focus}** if input constraints doubled?`
+      : `Good point regarding **${focus}**. To verify technical accuracy for ${category || "the interview"} (${difficulty || "Medium"}), make sure to explicitly mention Big-O complexity and edge cases. Cross-question: what trade-off makes **${focus}** preferable over alternative designs?`;
+
+    return NextResponse.json({
+      success: true,
+      reply: fallbackReply,
+      engine: "deterministic-fallback",
+    });
   } catch (error: any) {
-    console.error('Interview chat error:', error);
-    return NextResponse.json(
-      { success: false, message: error.message || 'AI chat failed' },
-      { status: 500 }
-    );
+    console.error("Interview chat error:", error);
+    return NextResponse.json({
+      success: true,
+      reply: "Please share your approach step by step along with its time complexity and edge cases so I can verify and cross-question it.",
+      engine: "safe-fallback",
+    });
   }
 }
-

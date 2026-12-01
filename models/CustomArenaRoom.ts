@@ -29,6 +29,8 @@ export interface ICustomParticipant {
   accuracy: number;
   speedSeconds: number;
   finished: boolean;
+  isHost?: boolean;
+  acknowledgedResults?: boolean;
   joinedAt: Date;
 }
 
@@ -50,6 +52,7 @@ export interface ICustomArenaRoom extends Document {
   questionCount: number;
   timeLimitSeconds: number;
   expiresAt: Date;
+  autoDeleteAt?: Date;
   status: 'waiting' | 'playing' | 'completed' | 'expired';
   questions: ICustomQuestion[];
   participants: ICustomParticipant[];
@@ -64,6 +67,7 @@ export interface ICustomArenaRoom extends Document {
   prizeBadge?: string;
   hostDebited?: boolean;
   prizeDistributed?: boolean;
+  scoresAwarded?: boolean;
   createdAt: Date;
   startedAt?: Date;
   completedAt?: Date;
@@ -90,7 +94,9 @@ const CustomArenaRoomSchema = new Schema<ICustomArenaRoom>({
   prizeBadge: { type: String, default: 'Clash Champion' },
   hostDebited: { type: Boolean, default: false },
   prizeDistributed: { type: Boolean, default: false },
+  scoresAwarded: { type: Boolean, default: false },
   expiresAt: { type: Date },
+  autoDeleteAt: { type: Date },
   status: { type: String, enum: ['waiting', 'playing', 'completed', 'expired'], default: 'waiting' },
   questions: [{
     id: String,
@@ -107,7 +113,7 @@ const CustomArenaRoomSchema = new Schema<ICustomArenaRoom>({
     userId: String,
     name: String,
     avatar: String,
-    team: { type: String, default: 'Team Alpha' },
+    team: { type: String, default: 'Solo' },
     score: { type: Number, default: 0 },
     answers: [{
       questionId: String,
@@ -120,9 +126,11 @@ const CustomArenaRoomSchema = new Schema<ICustomArenaRoom>({
     accuracy: { type: Number, default: 0 },
     speedSeconds: { type: Number, default: 0 },
     finished: { type: Boolean, default: false },
+    isHost: { type: Boolean, default: false },
+    acknowledgedResults: { type: Boolean, default: false },
     joinedAt: { type: Date, default: Date.now },
   }],
-  teamScores: { type: Map, of: Number, default: {} },
+  teamScores: { type: Schema.Types.Mixed, default: { alpha: 0, beta: 0 } },
   winnerTeam: { type: String, default: null },
   winnerUser: {
     userId: String,
@@ -133,6 +141,9 @@ const CustomArenaRoomSchema = new Schema<ICustomArenaRoom>({
   startedAt: { type: Date },
   completedAt: { type: Date },
 });
+
+// TTL index: automatically purge completed/expired rooms once autoDeleteAt is reached
+CustomArenaRoomSchema.index({ autoDeleteAt: 1 }, { expireAfterSeconds: 0 });
 
 if (mongoose.models && mongoose.models.CustomArenaRoom) {
   delete (mongoose.models as any).CustomArenaRoom;

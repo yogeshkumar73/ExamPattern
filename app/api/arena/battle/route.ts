@@ -275,15 +275,18 @@ export async function POST(req: NextRequest) {
           ).toFixed(2)
         );
 
-    // Battle history (keep last 20)
+    // Battle history (keep last 20 unique entries by battleId)
+    const entryBattleId = battleId || `battle-${Date.now()}`;
     if (!user.battleHistory) user.battleHistory = [];
-    user.battleHistory.unshift({
-      battleId: battleId || `battle-${Date.now()}`,
-      mode, difficulty, result, xpGained: xpGained || 0,
-      pointsGained: pointsGained || 0, opponentName, score, accuracy,
-      timestamp: new Date(),
-    });
-    user.battleHistory = user.battleHistory.slice(0, 20);
+    user.battleHistory = [
+      {
+        battleId: entryBattleId,
+        mode, difficulty, result, xpGained: xpGained || 0,
+        pointsGained: pointsGained || 0, opponentName, score, accuracy,
+        timestamp: new Date(),
+      },
+      ...user.battleHistory.filter((h: any) => !h?.battleId || h.battleId !== entryBattleId),
+    ].slice(0, 20);
 
     // Legacy rank update
     if (user.points >= 1000) user.rank = 'Platinum';
@@ -399,7 +402,17 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: 'User not found' }, { status: 404 });
     }
 
-    return NextResponse.json({ battleHistory: user?.battleHistory || [], stats: { wins: user?.wins, losses: user?.losses, total: user?.totalBattles } });
+    const rawHistory: any[] = Array.isArray(user?.battleHistory) ? user.battleHistory : [];
+    const seenBattleIds = new Set<string>();
+    const dedupedHistory = rawHistory.filter((item: any) => {
+      const id = item?.battleId ? String(item.battleId) : '';
+      if (!id) return true;
+      if (seenBattleIds.has(id)) return false;
+      seenBattleIds.add(id);
+      return true;
+    });
+
+    return NextResponse.json({ battleHistory: dedupedHistory, stats: { wins: user?.wins, losses: user?.losses, total: user?.totalBattles } });
   } catch (err: any) {
     console.error('GET /api/arena/battle error:', err);
     return NextResponse.json({ error: err.message }, { status: 500 });

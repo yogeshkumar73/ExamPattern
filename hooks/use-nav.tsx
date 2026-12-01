@@ -25,6 +25,8 @@ export type Step =
   | "developer"
   | "lab"
   | "guider"
+  | "manim"
+  | "brave-search"
   | "arena"
   | "feedback"
   | "community-join"

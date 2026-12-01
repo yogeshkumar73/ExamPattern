@@ -235,9 +235,9 @@ export async function PATCH(req: NextRequest) {
     try {
       await dbConnect();
       const mongoose = (await import("mongoose")).default;
-      const query = mongoose.isValidObjectId(paperId) 
-        ? { _id: paperId } 
-        : { $or: [{ paperId }, { _id: paperId }] };
+      const query = mongoose.isValidObjectId(paperId)
+        ? { $or: [{ _id: paperId }, { paperId }] }
+        : { paperId };
 
       if (action === "approve") {
         const updated = await Paper.findOneAndUpdate(

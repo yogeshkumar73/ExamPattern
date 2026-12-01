@@ -43,9 +43,96 @@ export function generateSessionToken(userId: string, email: string, role: string
   }
 }
 
+const MAX_INLINE_AVATAR_CHARS = 32_000
+
 /**
- * Store the active session with its generated token in sessionStorage.
- * This guarantees expiration when the browser window or tab is closed.
+ * Strip oversized blobs (multi-MB base64 avatars, large arrays) before writing to Web Storage
+ * so sessionStorage/localStorage never exceed their ~5MB quota.
+ */
+function buildCompactSessionPayload(
+  user: any,
+  token: string,
+  role: string,
+  isAdmin: boolean,
+  stripMedia = false
+): AuraSessionData {
+  const userId = user?.id || user?._id || "USR-UNKNOWN"
+  const {
+    battleHistory: _bh,
+    achievements: _ach,
+    notifications: _notif,
+    ...rest
+  } = user || {}
+
+  let safePhotoUrl = typeof rest.photoUrl === "string" ? rest.photoUrl : ""
+  let safeAvatar = typeof rest.avatar === "string" ? rest.avatar : ""
+
+  if (stripMedia || safePhotoUrl.length > MAX_INLINE_AVATAR_CHARS) {
+    safePhotoUrl = ""
+  }
+  if (stripMedia || safeAvatar.length > MAX_INLINE_AVATAR_CHARS) {
+    safeAvatar = ""
+  }
+
+  return {
+    user: {
+      ...rest,
+      id: userId,
+      role,
+      isAdmin,
+      photoUrl: safePhotoUrl,
+      avatar: safeAvatar,
+    },
+    token,
+    role,
+    isAdmin,
+    loginTime: new Date().toISOString(),
+  }
+}
+
+function pruneTransientStorageKeys(storage: Storage): void {
+  try {
+    const keysToRemove: string[] = []
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i)
+      if (!k) continue
+      if (
+        k.startsWith("aura_browser_") ||
+        k.startsWith("aura_user_loc_") ||
+        k.startsWith("aura_papers_") ||
+        k === SESSION_KEY
+      ) {
+        keysToRemove.push(k)
+      }
+    }
+    for (const k of keysToRemove) {
+      storage.removeItem(k)
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+function writeStorageSafely(storage: Storage, serialized: string, fallbackSerialized: string, token: string): boolean {
+  try {
+    storage.setItem(SESSION_KEY, serialized)
+    storage.setItem(TOKEN_KEY, token)
+    return true
+  } catch {
+    pruneTransientStorageKeys(storage)
+    try {
+      storage.setItem(SESSION_KEY, fallbackSerialized)
+      storage.setItem(TOKEN_KEY, token)
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
+/**
+ * Store the active session with its generated token in sessionStorage and localStorage.
+ * Automatically compacts large user blobs to prevent QuotaExceededError.
  */
 export function storeSession(data: { user: any; token?: string; role?: string; isAdmin?: boolean }): void {
   if (typeof window === "undefined") return
@@ -59,27 +146,17 @@ export function storeSession(data: { user: any; token?: string; role?: string; i
   // Generate a verified session token if not already provided
   const token = data.token || generateSessionToken(userId, email, role).token
 
-  const payload: AuraSessionData = {
-    user: {
-      ...user,
-      id: userId,
-      role,
-      isAdmin,
-    },
-    token,
-    role,
-    isAdmin,
-    loginTime: new Date().toISOString(),
-  }
+  const compactPayload = buildCompactSessionPayload(user, token, role, isAdmin, false)
+  const minimalPayload = buildCompactSessionPayload(user, token, role, isAdmin, true)
 
-  // Store in sessionStorage and localStorage for reliable persistence across tabs/reloads
-  try {
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(payload))
-    sessionStorage.setItem(TOKEN_KEY, token)
-    localStorage.setItem(SESSION_KEY, JSON.stringify(payload))
-    localStorage.setItem(TOKEN_KEY, token)
-  } catch (err) {
-    console.error("[SessionStorage] Failed to store session:", err)
+  const serialized = JSON.stringify(compactPayload)
+  const fallbackSerialized = JSON.stringify(minimalPayload)
+
+  const sessionOk = writeStorageSafely(sessionStorage, serialized, fallbackSerialized, token)
+  const localOk = writeStorageSafely(localStorage, serialized, fallbackSerialized, token)
+
+  if (!sessionOk && !localOk) {
+    console.warn("[SessionStorage] Unable to persist session in browser storage (quota full or disabled).")
   }
 }
 

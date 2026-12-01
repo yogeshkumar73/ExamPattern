@@ -79,7 +79,7 @@ export default function AdminArenaApprovals() {
 
       const response = await fetch(
         `/api/admin/arena-approvals?status=${filterStatus}&page=${page}&limit=${pagination.limit}`,
-        { headers }
+        { headers, credentials: 'include' }
       );
 
       if (!response.ok) {
@@ -119,6 +119,7 @@ export default function AdminArenaApprovals() {
       const response = await fetch('/api/admin/arena-approvals', {
         method: 'POST',
         headers,
+        credentials: 'include',
         body: JSON.stringify({
           userId,
           action,
@@ -167,6 +168,7 @@ export default function AdminArenaApprovals() {
       const response = await fetch('/api/admin/arena-approvals', {
         method: 'PUT',
         headers,
+        credentials: 'include',
         body: JSON.stringify({
           userIds: selectedUsers,
           action,

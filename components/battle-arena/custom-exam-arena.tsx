@@ -9,6 +9,12 @@ import {
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import type {
+  ClashQuestion,
+  ClashParticipant,
+  ClashRoomData,
+  ClashTeam,
+} from '@/lib/types/custom-room'
 
 interface CustomExamArenaProps {
   currentUser: {
@@ -24,70 +30,9 @@ interface CustomExamArenaProps {
   onBackToLobby?: () => void
 }
 
-interface Question {
-  id: string
-  question: string
-  type: 'mcq' | 'written'
-  options?: string[]
-  correctOption?: number
-  modelAnswer?: string
-  keyPoints?: string[]
-  points: number
-}
-
-interface Participant {
-  userId: string
-  name: string
-  avatar?: string
-  team: 'alpha' | 'beta' | 'none'
-  score: number
-  rank?: number
-  completed: boolean
-  isHost: boolean
-  answers: {
-    questionId: string
-    userAnswer: string
-    similarityScore: number
-    awardedPoints: number
-    feedback: string
-  }[]
-}
-
-interface RoomData {
-  _id: string
-  roomId: string
-  title: string
-  hostId: string
-  hostName: string
-  hostAvatar?: string
-  roomCode: string
-  password?: string
-  isPrivate: boolean
-  matchType: '1v1' | 'team' | 'open'
-  examFormat: 'mcqs' | 'written' | 'mixed'
-  maxPlayers: number
-  timeLimitMinutes: number
-  prizeCoins?: number
-  prizeBadge?: string
-  hostDebited?: boolean
-  prizeDistributed?: boolean
-  winnerUser?: {
-    userId: string
-    name: string
-    score: number
-  }
-  documentName?: string
-  documentContent?: string
-  status: 'waiting' | 'in_progress' | 'playing' | 'completed' | 'expired'
-  questions: Question[]
-  participants: Participant[]
-  teamScores: {
-    alpha: number
-    beta: number
-  }
-  startedAt?: string
-  expiresAt?: string
-}
+type Question = ClashQuestion
+type Participant = ClashParticipant
+type RoomData = ClashRoomData
 
 export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaProps) {
   // Navigation inside Custom Arena: 'browse' | 'create' | 'lobby' | 'exam' | 'results'
@@ -143,13 +88,43 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
   const [editTimeLimit, setEditTimeLimit] = useState(10)
   const [editMaxPlayers, setEditMaxPlayers] = useState(4)
 
-  const isHost = currentRoom?.hostId === currentUser?.id
+  const isHost = Boolean(currentUser?.id && currentRoom?.hostId === currentUser.id)
 
-  // 1. Fetch live rooms
+  const computeRemainingFromRoom = (room?: RoomData | null): number => {
+    if (!room) return 600
+    if (room.expiresAt) {
+      const diff = Math.floor((new Date(room.expiresAt).getTime() - Date.now()) / 1000)
+      return Math.max(1, diff)
+    }
+    return Math.max(60, Number(room.timeLimitSeconds || (room.timeLimitMinutes || 10) * 60))
+  }
+
+  const resetLocalExamState = (room?: RoomData | null) => {
+    setCurrentQuestionIndex(0)
+    setSelectedMcqOption(null)
+    setWrittenAnswerInput('')
+    setLastSubmissionFeedback(null)
+    setExamFinished(false)
+    setRemainingSeconds(computeRemainingFromRoom(room))
+  }
+
+  // Isolate user session: reset active room view if signed-in user switches
+  const prevUserIdRef = useRef<string | undefined>(currentUser?.id)
+  useEffect(() => {
+    if (prevUserIdRef.current !== currentUser?.id) {
+      prevUserIdRef.current = currentUser?.id
+      setCurrentRoom(null)
+      resetLocalExamState(null)
+      setView('browse')
+    }
+  }, [currentUser?.id])
+
+  // 1. Fetch ONLY live active real-user rooms (completed/bot rooms are excluded)
   const fetchLiveRooms = async () => {
     setLoadingRooms(true)
     try {
-      const res = await fetch('/api/arena/custom-room')
+      const userParam = currentUser?.id ? `?userId=${encodeURIComponent(currentUser.id)}` : ''
+      const res = await fetch(`/api/arena/custom-room${userParam}`)
       if (res.ok) {
         const data = await res.json()
         setAllRooms(data.rooms || [])
@@ -162,25 +137,42 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
   }
 
   useEffect(() => {
+    if (view !== 'browse') return
     fetchLiveRooms()
-    const iv = setInterval(fetchLiveRooms, 6000)
+    const iv = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        fetchLiveRooms()
+      }
+    }, 6000)
     return () => clearInterval(iv)
-  }, [])
+  }, [view, currentUser?.id])
 
-  // 2. Poll room details when in lobby or exam
+  // 2. Poll isolated room details when in lobby or exam
   useEffect(() => {
-    if (!currentRoom || view === 'browse' || view === 'create') return
+    if (!currentRoom || !currentUser?.id || view === 'browse' || view === 'create' || view === 'results') return
 
     const pollInterval = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       try {
-        const res = await fetch(`/api/arena/custom-room?roomId=${currentRoom.roomId}`)
+        const res = await fetch(
+          `/api/arena/custom-room?roomId=${encodeURIComponent(currentRoom.roomId)}&userId=${encodeURIComponent(currentUser.id)}`
+        )
+        if (res.status === 404) {
+          setCurrentRoom(null)
+          resetLocalExamState(null)
+          setView('browse')
+          fetchLiveRooms()
+          return
+        }
         if (res.ok) {
           const data = await res.json()
           if (data.room) {
             setCurrentRoom(data.room)
             if ((data.room.status === 'in_progress' || data.room.status === 'playing') && view === 'lobby') {
+              resetLocalExamState(data.room)
               setView('exam')
-            } else if (data.room.status === 'completed' && view === 'exam') {
+            } else if (data.room.status === 'completed') {
+              setExamFinished(true)
               setView('results')
             }
           }
@@ -191,7 +183,7 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
     }, 2500)
 
     return () => clearInterval(pollInterval)
-  }, [currentRoom?.roomId, view])
+  }, [currentRoom?.roomId, currentUser?.id, view])
 
   // 3. Countdown timer during exam
   useEffect(() => {
@@ -249,16 +241,20 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
     reader.readAsText(file)
   }
 
-  // CREATE ROOM HANDLER (With Host Prize Coins Debit & Public/Private Setting)
+  // CREATE ROOM HANDLER (Real User Only, Host Prize Coins Debit & Public/Private Setting)
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!currentUser?.id) {
+      setRoomError('Please sign in with a real user account to create a Study Clash room.')
+      return
+    }
     setCreatingLoading(true)
     setRoomError(null)
 
     try {
-      const effectiveHostId = currentUser?.id || 'host-student'
-      const effectiveHostName = currentUser?.name || 'Host Student'
-      const effectiveHostAvatar = currentUser?.avatar || ''
+      const effectiveHostId = currentUser.id
+      const effectiveHostName = currentUser.name || 'Student'
+      const effectiveHostAvatar = currentUser.avatar || ''
 
       const payload = {
         title: createTitle.trim() || 'Custom Syllabus Clash',
@@ -296,6 +292,7 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
         throw new Error(data.message || data.error || 'Failed to create room')
       }
 
+      resetLocalExamState(data.room)
       setCurrentRoom(data.room)
       setView('lobby')
     } catch (err: any) {
@@ -305,9 +302,12 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
     }
   }
 
-  // JOIN ROOM HANDLER (Direct Public Join with No Password, or Private with Password)
+  // JOIN ROOM HANDLER (Real User Only, Direct Public Join or Private with Password)
   const handleJoinRoom = async (roomCode: string, passwordAttempt?: string) => {
-    if (!currentUser) return
+    if (!currentUser?.id) {
+      setRoomError('Please sign in with a real user account to join a Study Clash room.')
+      return
+    }
     setJoiningLoading(true)
     setRoomError(null)
 
@@ -332,6 +332,7 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
         throw new Error(data.message || data.error || 'Failed to join room')
       }
 
+      resetLocalExamState(data.room)
       setCurrentRoom(data.room)
       setJoinModalOpen(false)
       setJoinCodeInput('')
@@ -451,8 +452,8 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
       })
       const data = await res.json()
       if (res.ok && data.room) {
+        resetLocalExamState(data.room)
         setCurrentRoom(data.room)
-        setRemainingSeconds((data.room.timeLimitMinutes || 10) * 60)
         setView('exam')
       }
     } catch (e) {
@@ -489,7 +490,15 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
       if (res.ok && data.room) {
         setCurrentRoom(data.room)
         setLastSubmissionFeedback(data.evaluation)
-        
+
+        if (data.room.status === 'completed') {
+          setTimeout(() => {
+            setExamFinished(true)
+            setView('results')
+          }, 900)
+          return
+        }
+
         // Advance to next question automatically if available
         if (currentQuestionIndex < currentRoom.questions.length - 1) {
           setTimeout(() => {
@@ -507,15 +516,15 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
     }
   }
 
-  // FINISH EXAM
-  const handleFinishExam = async () => {
+  // FINISH EXAM (Marks this user finished; if all finished or host ends match, finalizes scores & auto-removes room)
+  const handleFinishExam = async (forceEndMatch = false) => {
     if (!currentRoom || !currentUser) return
     try {
       const res = await fetch('/api/arena/custom-room', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          action: 'finish',
+          action: forceEndMatch ? 'end_match' : 'finish',
           roomId: currentRoom.roomId,
           userId: currentUser.id,
         }),
@@ -523,12 +532,51 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
       const data = await res.json()
       if (res.ok && data.room) {
         setCurrentRoom(data.room)
+        if (data.room.status === 'completed') {
+          setExamFinished(true)
+          setView('results')
+        }
       }
     } catch (e) {
       console.error('Error finishing exam', e)
-    } finally {
-      setExamFinished(true)
-      setView('results')
+    }
+  }
+
+  const handleExitCompletedResults = async (target: 'browse' | 'lobby') => {
+    if (currentRoom?.roomId && currentUser?.id) {
+      fetch('/api/arena/custom-room', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'ack_results',
+          roomId: currentRoom.roomId,
+          userId: currentUser.id,
+        }),
+      }).catch(() => {})
+    }
+    setCurrentRoom(null)
+    resetLocalExamState(null)
+    if (target === 'lobby' && onBackToLobby) {
+      onBackToLobby()
+    } else {
+      setView('browse')
+      fetchLiveRooms()
+    }
+  }
+
+  const handleDeleteLobbyRoom = async () => {
+    if (!currentRoom?.roomId || !currentUser?.id || !isHost) return
+    try {
+      await fetch(
+        `/api/arena/custom-room?roomId=${encodeURIComponent(currentRoom.roomId)}&userId=${encodeURIComponent(currentUser.id)}`,
+        { method: 'DELETE' }
+      )
+      setCurrentRoom(null)
+      resetLocalExamState(null)
+      setView('browse')
+      fetchLiveRooms()
+    } catch (e) {
+      console.error('Failed to cancel room', e)
     }
   }
 
@@ -552,8 +600,8 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
 
   // Sorted participants for leaderboard
   const rankedParticipants = [...(currentRoom?.participants || [])].sort((a, b) => b.score - a.score)
-  const alphaParticipants = (currentRoom?.participants || []).filter(p => p.team === 'alpha' || p.team === 'Team Alpha').sort((a, b) => b.score - a.score)
-  const betaParticipants = (currentRoom?.participants || []).filter(p => p.team === 'beta' || p.team === 'Team Beta').sort((a, b) => b.score - a.score)
+  const alphaParticipants = (currentRoom?.participants || []).filter(p => p.team === 'Team Alpha').sort((a, b) => b.score - a.score)
+  const betaParticipants = (currentRoom?.participants || []).filter(p => p.team === 'Team Beta').sort((a, b) => b.score - a.score)
 
   // =========================================================================
   // VIEW 1: BROWSE PUBLIC & LIVE CLASH ROOMS
@@ -608,6 +656,16 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
             </Button>
           </div>
         </div>
+
+        {roomError && !joinModalOpen && (
+          <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 flex-shrink-0" />
+              {roomError}
+            </span>
+            <button onClick={() => setRoomError(null)} className="text-rose-200 hover:text-white text-xs">✕</button>
+          </div>
+        )}
 
         {/* Search & Filter Bar */}
         <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-black/40 border border-white/10 p-3 rounded-xl">
@@ -1397,7 +1455,7 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
                     {alphaParticipants.length} Members
                   </span>
                 </div>
-                {myParticipant?.team !== 'alpha' && (
+                {myParticipant?.team !== 'Team Alpha' && (
                   <Button
                     size="sm"
                     onClick={() => handleChangeTeam('alpha')}
@@ -1438,7 +1496,7 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
                     {betaParticipants.length} Members
                   </span>
                 </div>
-                {myParticipant?.team !== 'beta' && (
+                {myParticipant?.team !== 'Team Beta' && (
                   <Button
                     size="sm"
                     onClick={() => handleChangeTeam('beta')}
@@ -1500,13 +1558,30 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
         )}
 
         <div className="flex items-center justify-between pt-2">
-          <Button
-            variant="ghost"
-            onClick={() => setView('browse')}
-            className="text-white/60 hover:text-white text-xs"
-          >
-            ← Leave Lobby
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setCurrentRoom(null)
+                resetLocalExamState(null)
+                setView('browse')
+                fetchLiveRooms()
+              }}
+              className="text-white/60 hover:text-white text-xs"
+            >
+              ← Leave Lobby
+            </Button>
+            {isHost && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleDeleteLobbyRoom}
+                className="border-rose-500/30 text-rose-400 hover:bg-rose-500/10 text-xs font-bold"
+              >
+                Cancel &amp; Delete Room
+              </Button>
+            )}
+          </div>
           <div className="text-xs text-purple-300 font-mono font-bold flex items-center gap-1">
             <Sparkles className="w-3 h-3" /> Questions will be multicast simultaneously to all students
           </div>
@@ -1560,7 +1635,7 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
 
             <Button
               size="sm"
-              onClick={handleFinishExam}
+              onClick={() => handleFinishExam(false)}
               className="bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold h-7 px-3"
             >
               Finish Paper
@@ -1594,7 +1669,23 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
         </div>
 
         {/* Question Solving Container */}
-        {activeQ ? (
+        {myParticipant?.finished && currentRoom.status !== 'completed' ? (
+          <div className="text-center py-14 px-6 arena-card border-purple-500/30 space-y-4 rounded-2xl">
+            <CheckCircle2 className="w-12 h-12 text-emerald-400 mx-auto" />
+            <h4 className="text-lg font-black text-white">Your Answers Are Submitted!</h4>
+            <p className="text-xs text-white/60 max-w-md mx-auto">
+              Your score ({myParticipant.score} pts) is recorded. Waiting for the remaining competitors to finish so final rankings and prizes can be awarded and the room automatically cleared.
+            </p>
+            {isHost && (
+              <Button
+                onClick={() => handleFinishExam(true)}
+                className="bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold px-5"
+              >
+                End Competition &amp; Finalize Scores Now
+              </Button>
+            )}
+          </div>
+        ) : activeQ ? (
           <div className="arena-card p-6 border-white/10 space-y-6 rounded-2xl">
             <div>
               <div className="flex items-center justify-between mb-2">
@@ -1711,7 +1802,7 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
             <CheckCircle2 className="w-12 h-12 text-emerald-400 mx-auto mb-3" />
             <h4 className="text-base font-bold text-white mb-2">Paper Completed!</h4>
             <p className="text-xs text-white/50 mb-4">Click below to finalize rankings and award prize coins &amp; badges.</p>
-            <Button onClick={handleFinishExam} className="bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold">
+            <Button onClick={() => handleFinishExam(false)} className="bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold">
               View Final Results &amp; Awards 🏆
             </Button>
           </div>
@@ -1848,8 +1939,8 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
                       {p.userId === currentUser?.id && <Badge className="bg-purple-600/30 text-purple-300 text-[10px]">You</Badge>}
                     </div>
                     {isTeamBattle && (
-                      <span className={`text-[10px] font-mono ${p.team === 'alpha' ? 'text-blue-400' : 'text-rose-400'}`}>
-                        {p.team === 'alpha' ? 'Team Alpha' : 'Team Beta'}
+                      <span className={`text-[10px] font-mono ${p.team === 'Team Alpha' ? 'text-blue-400' : 'text-rose-400'}`}>
+                        {p.team === 'Team Alpha' ? 'Team Alpha' : 'Team Beta'}
                       </span>
                     )}
                   </div>
@@ -1869,11 +1960,7 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
         {/* Back to Clash Browser */}
         <div className="flex items-center justify-between pt-2">
           <Button
-            onClick={() => {
-              setCurrentRoom(null)
-              setView('browse')
-              fetchLiveRooms()
-            }}
+            onClick={() => handleExitCompletedResults('browse')}
             className="bg-white/10 hover:bg-white/20 text-white text-xs font-bold"
           >
             ← Back to Study Clash Rooms
@@ -1881,7 +1968,7 @@ export function CustomExamArena({ currentUser, onBackToLobby }: CustomExamArenaP
 
           {onBackToLobby && (
             <Button
-              onClick={onBackToLobby}
+              onClick={() => handleExitCompletedResults('lobby')}
               className="bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold"
             >
               Return to Battle Arena

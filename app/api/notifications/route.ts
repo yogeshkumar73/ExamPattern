@@ -10,30 +10,59 @@ import {
   getRecipientsList,
 } from '@/lib/services/notificationService';
 
+function computeNotificationsHash(notifications: any[]): string {
+  if (!notifications || notifications.length === 0) return '0';
+  const ids = notifications
+    .slice(0, 20)
+    .map((n: any) => String(n._id || n.id || ''))
+    .join(',');
+  return `${notifications.length}:${ids}`;
+}
+
 export async function GET(req: Request) {
   try {
     const url = new URL(req.url);
-    const userId = url.searchParams.get('userId');
-    const email = url.searchParams.get('email');
+    const userId = url.searchParams.get('userId') || undefined;
+    const email = url.searchParams.get('email') || undefined;
     const action = url.searchParams.get('action');
     const unread = url.searchParams.get('unread') === 'true';
+    const knownHash = url.searchParams.get('hash');
 
     await dbConnect();
 
+    if (action === 'health') {
+      return NextResponse.json({ success: true, service: 'notifications', status: 'operational' }, { status: 200 });
+    }
+
     // If requested, return available recipients (students) to message
     if (action === 'recipients') {
-      const currentUserId = userId || undefined;
-      const recipients = await getRecipientsList(currentUserId);
+      const recipients = await getRecipientsList(userId);
       return NextResponse.json({ success: true, recipients }, { status: 200 });
     }
 
-    const identifier = userId || email;
-    if (!identifier) {
+    if (!userId && !email) {
       return NextResponse.json({ success: false, message: 'userId or email is required' }, { status: 400 });
     }
 
-    const notifications = await getNotificationsForUser(identifier, unread);
+    const notifications = await getNotificationsForUser({ userId, email }, unread);
     const unreadCount = notifications.filter((n: any) => !n.isRead).length;
+    const currentHash = computeNotificationsHash(notifications);
+
+    // Bandwidth-saving response when client already has exact latest notifications
+    if (knownHash && knownHash === currentHash) {
+      return NextResponse.json(
+        {
+          success: true,
+          unchanged: true,
+          unreadCount,
+          hash: currentHash,
+        },
+        {
+          status: 200,
+          headers: { 'Cache-Control': 'private, no-store' },
+        }
+      );
+    }
 
     return NextResponse.json(
       {
@@ -41,8 +70,12 @@ export async function GET(req: Request) {
         notifications,
         unreadCount,
         total: notifications.length,
+        hash: currentHash,
       },
-      { status: 200 }
+      {
+        status: 200,
+        headers: { 'Cache-Control': 'private, no-store' },
+      }
     );
   } catch (error: any) {
     console.error('GET /api/notifications error:', error);
@@ -136,11 +169,10 @@ export async function PUT(req: Request) {
     await dbConnect();
 
     if (markAll) {
-      const identifier = userId || email;
-      if (!identifier) {
+      if (!userId && !email) {
         return NextResponse.json({ success: false, message: 'userId or email is required to mark all as read' }, { status: 400 });
       }
-      await markAllNotificationsRead(identifier);
+      await markAllNotificationsRead({ userId, email });
       return NextResponse.json({ success: true, message: 'All notifications marked as read' }, { status: 200 });
     }
 

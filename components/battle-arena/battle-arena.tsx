@@ -24,6 +24,7 @@ import { StudentTournaments } from "./student-tournaments"
 import { FriendsPanel } from "./friends-panel"
 import { CustomExamArena } from "./custom-exam-arena"
 import { VisitProfileModal } from "./visit-profile-modal"
+import type { LiveMatchSummary, MatchmakingResponse, MatchOpponentInfo } from "@/lib/types/matchmaking"
 
 interface ArenaUser {
   id: string
@@ -201,10 +202,16 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
   const [inBattle, setInBattle] = useState(false)
   const [battleConfig, setBattleConfig] = useState<any>(null)
 
-  // 1v1 Matchmaking state
+  // 1v1 Matchmaking state (Spin-to-Connect Multi-User Queue)
   const [isSearchingMatch, setIsSearchingMatch] = useState(false)
   const [matchmakingTime, setMatchmakingTime] = useState(0)
-  const [matchedOpponent, setMatchedOpponent] = useState<any>(null)
+  const [matchWaitLimit, setMatchWaitLimit] = useState(10)
+  const [matchedOpponent, setMatchedOpponent] = useState<MatchOpponentInfo | null>(null)
+  const [matchedStatusText, setMatchedStatusText] = useState('')
+  const [liveMatches, setLiveMatches] = useState<LiveMatchSummary[]>([])
+  const matchQueueIdRef = useRef<string | null>(null)
+  const matchPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const liveMatchesHashRef = useRef<string>('')
 
   // Team Battle state
   const [teamSize, setTeamSize] = useState<2 | 3>(2)
@@ -289,18 +296,49 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
       }
     }
     loadUser()
-
-    // Simulate online count
-    const interval = setInterval(() => {
-      setOnlineCount(Math.floor(Math.random() * 50) + 120)
-    }, 5000)
-    setOnlineCount(Math.floor(Math.random() * 50) + 120)
-    return () => clearInterval(interval)
   }, [userId])
 
+  // Real live matches & online user count polling (lobby only, skips when hidden or unchanged)
   useEffect(() => {
+    if (inBattle || activeTab !== 'lobby') return
+
+    let mounted = true
+    const fetchLiveArenaState = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      try {
+        const hashParam = liveMatchesHashRef.current
+          ? `&hash=${encodeURIComponent(liveMatchesHashRef.current)}`
+          : ''
+        const res = await fetch(`/api/arena/matchmake?live=1${hashParam}`, { cache: 'no-store' })
+        if (!res.ok) return
+        const d = await res.json()
+        if (!mounted || !d?.success) return
+        if (d.hash) liveMatchesHashRef.current = d.hash
+        if (d.unchanged) return
+        if (typeof d.onlineCount === 'number') setOnlineCount(d.onlineCount)
+        if (Array.isArray(d.liveMatches)) setLiveMatches(d.liveMatches)
+      } catch (_) {}
+    }
+
+    fetchLiveArenaState()
+    const interval = setInterval(fetchLiveArenaState, 15000)
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') fetchLiveArenaState()
+    }
+    document.addEventListener('visibilitychange', onVisChange)
+    return () => {
+      mounted = false
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', onVisChange)
+    }
+  }, [activeTab, inBattle])
+
+  // Admin-only engine telemetry polling (saves bandwidth for all non-admin users & hidden tabs)
+  useEffect(() => {
+    if (!isEffectiveAdmin || activeTab !== 'telemetry' || inBattle) return
     let mounted = true
     const fetchTelemetry = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       try {
         const res = await fetch('/api/arena/telemetry')
         if (res.ok) {
@@ -310,10 +348,19 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
       } catch (_) {}
     }
     fetchTelemetry()
-    const iv = setInterval(fetchTelemetry, 3000)
+    const iv = setInterval(fetchTelemetry, 8000)
     return () => {
       mounted = false
       clearInterval(iv)
+    }
+  }, [isEffectiveAdmin, activeTab, inBattle])
+
+  useEffect(() => {
+    return () => {
+      if (matchPollTimerRef.current) {
+        clearInterval(matchPollTimerRef.current)
+        matchPollTimerRef.current = null
+      }
     }
   }, [])
 
@@ -430,57 +477,175 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
     }
   }, [selectedBattleType, arenaUser?.id])
 
+  const clearMatchPollTimer = () => {
+    if (matchPollTimerRef.current) {
+      clearInterval(matchPollTimerRef.current)
+      matchPollTimerRef.current = null
+    }
+  }
+
+  const launchMatched1v1Battle = (data: MatchmakingResponse) => {
+    clearMatchPollTimer()
+    matchQueueIdRef.current = null
+    const opponent: MatchOpponentInfo = data.opponent || {
+      userId: `bot-${Date.now()}`,
+      name: 'Nova Bot',
+      avatar: 'https://ui-avatars.com/api/?name=Nova+Bot&background=6366f1&color=fff',
+      arenaRank: arenaUser?.arenaRank || 'Bronze',
+      level: arenaUser?.level || 1,
+      isBot: true,
+    }
+    setMatchedOpponent(opponent)
+    setMatchedStatusText(
+      data.status === 'matched_user'
+        ? 'Real Challenger Connected! Syncing shared 1v1 match...'
+        : 'No live player in queue — Random Bot Challenger assigned!'
+    )
+
+    setTimeout(() => {
+      setIsSearchingMatch(false)
+      setBattleConfig({
+        mode: selectedMode,
+        difficulty: selectedDifficulty,
+        battleType: '1v1',
+        duelId: data.status === 'matched_user' && data.duelId ? data.duelId : undefined,
+        isBotMatch: Boolean(data.isBotMatch || opponent.isBot),
+        opponent: {
+          ...opponent,
+          id: opponent.userId,
+          photoUrl: opponent.avatar,
+        },
+        topic: selectedMode === 'custom' ? customTopic : undefined,
+        document: selectedMode === 'custom' ? customDocument : undefined,
+      })
+      setInBattle(true)
+    }, 1600)
+  }
+
+  const handleCancel1v1Search = async () => {
+    clearMatchPollTimer()
+    const qId = matchQueueIdRef.current
+    matchQueueIdRef.current = null
+    setIsSearchingMatch(false)
+    setMatchedOpponent(null)
+    setMatchedStatusText('')
+    if (qId && arenaUser?.id) {
+      try {
+        await fetch('/api/arena/matchmake', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'cancel',
+            queueId: qId,
+            userId: arenaUser.id,
+            mode: selectedMode,
+            difficulty: selectedDifficulty,
+          }),
+        })
+      } catch (_) {}
+    }
+  }
+
   const handleFind1v1Opponent = async () => {
-    if (isSearchingMatch) return
+    if (isSearchingMatch || !arenaUser?.id) return
+    clearMatchPollTimer()
     setIsSearchingMatch(true)
     setMatchmakingTime(0)
+    setMatchWaitLimit(10)
     setMatchedOpponent(null)
+    setMatchedStatusText('Spinning arena radar for a real challenger...')
+
+    const startBotFallback = () => {
+      launchMatched1v1Battle({
+        success: true,
+        status: 'matched_bot',
+        isBotMatch: true,
+        opponent: {
+          userId: `bot-fallback-${Date.now()}`,
+          name: 'Apex Striker [Bot]',
+          avatar: 'https://ui-avatars.com/api/?name=Apex+Striker&background=6366f1&color=fff',
+          arenaRank: arenaUser?.arenaRank || 'Silver',
+          level: Math.max(1, arenaUser?.level || 2),
+          isBot: true,
+        },
+      })
+    }
 
     try {
-      const res = await fetch('/api/arena/battle', {
+      const res = await fetch('/api/arena/matchmake', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          action: 'matchmake',
-          userId: arenaUser?.id,
-          rank: arenaUser?.arenaRank,
-          mode: selectedMode,
-        }),
-      })
-      const data = await res.json()
-      const opponent = data.opponent || {
-        name: 'Apex Striker',
-        photoUrl: 'https://ui-avatars.com/api/?name=Apex+Striker&background=6366f1&color=fff',
-        arenaRank: arenaUser?.arenaRank || 'Silver',
-        level: arenaUser?.level || 3,
-      }
-
-      setTimeout(() => {
-        setMatchedOpponent(opponent)
-        setTimeout(() => {
-          setIsSearchingMatch(false)
-          setBattleConfig({
-            mode: selectedMode,
-            difficulty: selectedDifficulty,
-            battleType: '1v1',
-            opponent,
-            topic: selectedMode === 'custom' ? customTopic : undefined,
-            document: selectedMode === 'custom' ? customDocument : undefined,
-          })
-          setInBattle(true)
-        }, 1800)
-      }, 2500)
-    } catch (_) {
-      setTimeout(() => {
-        setIsSearchingMatch(false)
-        setBattleConfig({
+          action: 'enqueue',
+          userId: arenaUser.id,
+          name: arenaUser.name,
+          avatar: arenaUser.avatar,
+          rank: arenaUser.arenaRank,
+          level: arenaUser.level,
           mode: selectedMode,
           difficulty: selectedDifficulty,
-          battleType: '1v1',
-          opponent: { name: 'Rival Blade', level: arenaUser?.level || 2, arenaRank: arenaUser?.arenaRank || 'Bronze' },
-        })
-        setInBattle(true)
-      }, 2000)
+        }),
+      })
+
+      const data: MatchmakingResponse = await res.json()
+      if (!data.success) {
+        startBotFallback()
+        return
+      }
+
+      if (typeof data.waitLimitSeconds === 'number') {
+        setMatchWaitLimit(data.waitLimitSeconds)
+      }
+
+      if (data.status === 'matched_user' || data.status === 'matched_bot') {
+        launchMatched1v1Battle(data)
+        return
+      }
+
+      if (!data.queueId) {
+        startBotFallback()
+        return
+      }
+
+      matchQueueIdRef.current = data.queueId
+      let inFlight = false
+      matchPollTimerRef.current = setInterval(async () => {
+        if (inFlight || !matchQueueIdRef.current) return
+        inFlight = true
+        try {
+          const pollRes = await fetch('/api/arena/matchmake', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'poll',
+              queueId: matchQueueIdRef.current,
+              userId: arenaUser.id,
+              name: arenaUser.name,
+              avatar: arenaUser.avatar,
+              rank: arenaUser.arenaRank,
+              level: arenaUser.level,
+              mode: selectedMode,
+              difficulty: selectedDifficulty,
+            }),
+          })
+          const pollData: MatchmakingResponse = await pollRes.json()
+          if (typeof pollData.elapsedSeconds === 'number') {
+            setMatchmakingTime(pollData.elapsedSeconds)
+          }
+          if (pollData.status === 'matched_user' || pollData.status === 'matched_bot') {
+            launchMatched1v1Battle(pollData)
+          } else if (!pollData.success && pollData.status === 'cancelled') {
+            clearMatchPollTimer()
+            setIsSearchingMatch(false)
+          }
+        } catch (_) {
+          // Keep spinning until timeout or next poll succeeds
+        } finally {
+          inFlight = false
+        }
+      }, 1500)
+    } catch (_) {
+      startBotFallback()
     }
   }
 
@@ -1370,38 +1535,42 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                   </div>
                 )}
 
-                {/* Live Matches */}
+                {/* Live Matches (Real Multi-User Battles Only) */}
                 <div className="arena-card p-4">
                   <div className="flex items-center justify-between mb-3">
                     <h3 className="text-white font-black text-sm flex items-center gap-2">
                       <Activity className="w-4 h-4 text-green-400 animate-pulse" /> LIVE BATTLES
                     </h3>
-                    <span className="text-xs text-white/40">{Math.floor(onlineCount / 3)} active</span>
+                    <span className="text-xs text-white/40">{liveMatches.length} active</span>
                   </div>
-                  <div className="space-y-2">
-                    {[
-                      { p1: 'CodeNinja', p2: 'AlgoMaster', mode: 'coding', diff: 'advanced', progress: 72 },
-                      { p1: 'MathGenius', p2: 'LogicKing', mode: 'math', diff: 'intermediate', progress: 45 },
-                      { p1: 'PuzzlePro', p2: 'BrainStorm', mode: 'puzzle', diff: 'expert', progress: 88 },
-                      { p1: 'GKChamp', p2: 'InfoGuru', mode: 'gk', diff: 'beginner', progress: 33 },
-                    ].map((m, i) => (
-                      <div key={i} className="p-2.5 bg-white/5 rounded-xl border border-white/5">
-                        <div className="flex items-center justify-between text-xs mb-1.5">
-                          <span className="text-white/70 font-bold">{m.p1}</span>
-                          <span className="text-white/30 text-[10px] px-2 py-0.5 bg-white/5 rounded-full uppercase">{m.mode}</span>
-                          <span className="text-white/70 font-bold">{m.p2}</span>
-                        </div>
-                        <div className="flex gap-1">
-                          <div className="flex-1 h-1.5 bg-indigo-500/30 rounded-full overflow-hidden">
-                            <div className="h-full bg-indigo-500 rounded-full" style={{ width: `${m.progress}%` }} />
+                  {liveMatches.length === 0 ? (
+                    <div className="p-4 bg-white/5 rounded-xl border border-white/5 text-center space-y-1">
+                      <p className="text-xs text-white/60 font-medium">No active player duels right now</p>
+                      <p className="text-[11px] text-white/40">Start a 1v1 spin match to challenge a live player</p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {liveMatches.map((m, idx) => (
+                        <div key={`${m.roomId || 'match'}-${idx}`} className="p-2.5 bg-white/5 rounded-xl border border-white/5">
+                          <div className="flex items-center justify-between text-xs mb-1.5 gap-1">
+                            <span className="text-white/80 font-bold truncate max-w-[85px]">{m.p1Name}</span>
+                            <span className="text-white/40 text-[10px] px-2 py-0.5 bg-white/5 rounded-full uppercase shrink-0">
+                              {m.mode}
+                            </span>
+                            <span className="text-white/80 font-bold truncate max-w-[85px] text-right">{m.p2Name}</span>
                           </div>
-                          <div className="flex-1 h-1.5 bg-rose-500/30 rounded-full overflow-hidden">
-                            <div className="h-full bg-rose-500 rounded-full" style={{ width: `${100 - m.progress}%` }} />
+                          <div className="flex gap-1">
+                            <div className="flex-1 h-1.5 bg-indigo-500/30 rounded-full overflow-hidden">
+                              <div className="h-full bg-indigo-500 rounded-full transition-all" style={{ width: `${m.progress}%` }} />
+                            </div>
+                            <div className="flex-1 h-1.5 bg-rose-500/30 rounded-full overflow-hidden">
+                              <div className="h-full bg-rose-500 rounded-full transition-all" style={{ width: `${100 - m.progress}%` }} />
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    ))}
-                  </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -1663,38 +1832,47 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
         </Tabs>
       </div>
 
-      {/* 1v1 Ranked Matchmaking Search Overlay */}
+      {/* 1v1 Spin-to-Connect Matchmaking Search Overlay */}
       {isSearchingMatch && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in">
           <div className="arena-card p-6 sm:p-8 max-w-sm w-full text-center space-y-4 border border-violet-500/40 bg-slate-900 shadow-2xl rounded-3xl">
             {!matchedOpponent ? (
               <>
-                <div className="relative w-24 h-24 mx-auto flex items-center justify-center">
-                  <div className="absolute inset-0 rounded-full border-4 border-violet-500/20 animate-ping" />
-                  <div className="w-20 h-20 rounded-full bg-violet-600/20 border-2 border-violet-500 flex items-center justify-center">
-                    <Swords className="w-10 h-10 text-violet-400 animate-pulse" />
+                <div className="relative w-28 h-28 mx-auto flex items-center justify-center">
+                  <div className="absolute inset-0 rounded-full border-4 border-dashed border-violet-500/40 animate-spin" style={{ animationDuration: '3s' }} />
+                  <div className="absolute inset-2 rounded-full border-2 border-cyan-400/30 animate-spin" style={{ animationDuration: '1.8s', animationDirection: 'reverse' }} />
+                  <div className="w-18 h-18 rounded-full bg-violet-600/20 border-2 border-violet-500 flex items-center justify-center">
+                    <Swords className="w-9 h-9 text-violet-400 animate-pulse" />
                   </div>
                 </div>
                 <div>
-                  <h3 className="text-lg font-black text-white">FINDING OPPONENT...</h3>
-                  <p className="text-xs text-white/60 mt-1">Matching in {arenaUser?.arenaRank || 'Ranked'} tier</p>
+                  <h3 className="text-lg font-black text-white">SPINNING FOR CHALLENGER...</h3>
+                  <p className="text-xs text-white/60 mt-1">
+                    Connecting real {arenaUser?.arenaRank || 'Ranked'} players ({selectedMode.toUpperCase()})
+                  </p>
+                  <p className="text-[11px] text-white/40 mt-1">
+                    Auto-assigns a practice bot if no live user joins in {matchWaitLimit}s
+                  </p>
                   <div className="font-mono text-indigo-400 font-bold text-sm mt-2">
-                    Searching: 00:{matchmakingTime < 10 ? `0${matchmakingTime}` : matchmakingTime}
+                    Spin: 00:{matchmakingTime < 10 ? `0${matchmakingTime}` : matchmakingTime} / 00:{matchWaitLimit < 10 ? `0${matchWaitLimit}` : matchWaitLimit}
                   </div>
                 </div>
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => setIsSearchingMatch(false)}
-                  className="border-white/10 text-white/60 text-xs"
+                  onClick={handleCancel1v1Search}
+                  className="border-white/10 text-white/70 hover:text-white text-xs"
                 >
-                  Cancel Queue
+                  Cancel Spin
                 </Button>
               </>
             ) : (
               <div className="space-y-4 animate-in zoom-in-95">
-                <Badge className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-xs py-1 px-3">
-                  MATCH FOUND!
+                <Badge className={matchedOpponent.isBot
+                  ? "bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs py-1 px-3"
+                  : "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-xs py-1 px-3"
+                }>
+                  {matchedOpponent.isBot ? 'PRACTICE BOT ASSIGNED' : 'LIVE USER MATCH FOUND!'}
                 </Badge>
                 <div className="flex items-center justify-center gap-4 py-2">
                   <div className="text-center">
@@ -1704,15 +1882,16 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                   <span className="font-black text-rose-500 text-lg">VS</span>
                   <div className="text-center">
                     <img
-                      src={matchedOpponent.photoUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(matchedOpponent.name)}&background=ef4444&color=fff`}
+                      src={matchedOpponent.avatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(matchedOpponent.name)}&background=ef4444&color=fff`}
                       alt={matchedOpponent.name}
                       className="w-14 h-14 rounded-2xl mx-auto object-cover border-2 border-rose-500"
                     />
-                    <div className="text-xs font-bold text-white mt-1 max-w-[80px] truncate">{matchedOpponent.name}</div>
+                    <div className="text-xs font-bold text-white mt-1 max-w-[90px] truncate">{matchedOpponent.name}</div>
+                    <div className="text-[10px] text-white/50">{matchedOpponent.arenaRank || 'Challenger'}</div>
                   </div>
                 </div>
                 <div className="text-xs text-white/60">
-                  Entering 1v1 Battle Arena in 2 seconds...
+                  {matchedStatusText || 'Entering 1v1 Battle Arena...'}
                 </div>
               </div>
             )}

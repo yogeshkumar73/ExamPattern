@@ -393,23 +393,7 @@ export function verifyAdminSessionToken(token: string | null | undefined): { val
 
   const trimmed = token.trim();
 
-  // 1. Support verified session tokens (e.g. aura_sess_<timestamp>_<uuid>)
-  if (trimmed.startsWith("aura_sess_")) {
-    const parts = trimmed.split("_");
-    if (parts.length >= 3) {
-      const timestamp = Number(parts[2]);
-      if (!isNaN(timestamp) && timestamp > 0) {
-        // Valid for up to 24 hours
-        if (Date.now() - timestamp < 24 * 60 * 60 * 1000) {
-          return { valid: true };
-        } else {
-          return { valid: false, reason: "Admin session has expired. Please log in again." };
-        }
-      }
-    }
-  }
-
-  // 2. Validate cryptographic HMAC-SHA256 signature (payload.signature)
+  // Validate cryptographic HMAC-SHA256 signature (payload.signature)
   const parts = trimmed.split(".");
   if (parts.length === 2) {
     const [payload, signature] = parts;
@@ -442,7 +426,7 @@ export function verifyAdminSessionToken(token: string | null | undefined): { val
  * Validates incoming admin request:
  * 1. Checks HttpOnly signed cookie `admin-session`
  * 2. Checks `Authorization: Bearer <token>`
- * 3. Checks verified x-session-user header with admin role
+ * 3. Checks signed token carried inside `x-session-user` (never accepts unsigned claims)
  */
 export function verifyAdminRequest(req: Request): { authorized: boolean; reason?: string } {
   // Check HttpOnly cookie
@@ -461,22 +445,17 @@ export function verifyAdminRequest(req: Request): { authorized: boolean; reason?
     if (verified.valid) return { authorized: true };
   }
 
-  // Check x-session-user header
+  // Check signed token inside x-session-user header (unsigned headers are rejected)
   const sessionUserHeader = req.headers.get("x-session-user");
   if (sessionUserHeader) {
     try {
       const parsed = JSON.parse(decodeURIComponent(sessionUserHeader));
       const user = parsed?.user || parsed;
       const isAdminRole = user?.role === "admin" || user?.isAdmin === true || parsed?.role === "admin" || parsed?.isAdmin === true;
-      if (isAdminRole) {
-        const tokenToCheck = user?.adminToken || parsed?.token || user?.token;
-        if (tokenToCheck) {
-          const verified = verifyAdminSessionToken(tokenToCheck);
-          if (verified.valid) return { authorized: true };
-        } else {
-          // Admin flag authenticated via internal session
-          return { authorized: true };
-        }
+      const tokenToCheck = user?.adminToken || parsed?.adminToken || parsed?.token || user?.token;
+      if (isAdminRole && tokenToCheck) {
+        const verified = verifyAdminSessionToken(tokenToCheck);
+        if (verified.valid) return { authorized: true };
       }
     } catch {}
   }

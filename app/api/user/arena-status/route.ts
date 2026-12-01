@@ -120,7 +120,12 @@ export async function GET(request: NextRequest) {
 
         badges: user.badges ?? [],
         gameStats: user.gameStats ?? {},
-        battleHistory: user.battleHistory ?? [],
+        battleHistory: Array.isArray(user.battleHistory)
+          ? user.battleHistory.filter((item: any, idx: number, arr: any[]) => {
+              const id = item?.battleId ? String(item.battleId) : '';
+              return !id || arr.findIndex((x: any) => String(x?.battleId || '') === id) === idx;
+            })
+          : [],
 
         arenaApprovalStatus: approvalStatus,
         arenaApprovalReason: arenaAccess.rejectionReason,

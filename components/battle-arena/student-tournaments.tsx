@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef, useCallback } from "react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
@@ -11,6 +11,7 @@ import {
 } from "lucide-react"
 import { TournamentGame } from "./tournament-game"
 import { TournamentResult } from "./tournament-result"
+import type { TournamentRoomState } from "@/lib/types/tournament"
 
 interface StudentTournamentsProps {
   user: any
@@ -36,7 +37,8 @@ const DIFFICULTIES = [
 const PRIZE_OPTIONS = [500, 1000, 2500, 5000, 10000]
 
 export function StudentTournaments({ user }: StudentTournamentsProps) {
-  const [tournaments, setTournaments] = useState<any[]>([])
+  const [tournaments, setTournaments] = useState<TournamentRoomState[]>([])
+  const [completedHistory, setCompletedHistory] = useState<TournamentRoomState[]>([])
   const [loading, setLoading] = useState(true)
   const [creating, setCreating] = useState(false)
   const [actionLoading, setActionLoading] = useState<string | null>(null)
@@ -44,7 +46,10 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
   const [showCreateForm, setShowCreateForm] = useState(false)
   const [showGameMode, setShowGameMode] = useState(false)
   const [showResults, setShowResults] = useState(false)
-  const [selectedTournament, setSelectedTournament] = useState<any>(null)
+  const [selectedTournament, setSelectedTournament] = useState<TournamentRoomState | any>(null)
+  const listHashRef = useRef<string>('')
+  const inFlightFetchRef = useRef<boolean>(false)
+  const handledInviteRef = useRef<string>('')
   
   // Quick Code / Direct Link Modal
   const [showCodeJoinModal, setShowCodeJoinModal] = useState(false)
@@ -84,93 +89,117 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
     customRules: '',
   })
 
-  const fetchTournaments = async () => {
+  const fetchTournaments = useCallback(async (silent = false) => {
+    if (inFlightFetchRef.current) return
+    if (silent && typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    inFlightFetchRef.current = true
     try {
-      const param = user?.id ? `?userId=${encodeURIComponent(user.id)}` : ''
-      const res = await fetch(`/api/arena/tournaments${param}`)
+      const params = new URLSearchParams()
+      if (user?.id) params.set('userId', user.id)
+      if (silent && listHashRef.current) params.set('hash', listHashRef.current)
+      const qs = params.toString() ? `?${params.toString()}` : ''
+      const res = await fetch(`/api/arena/tournaments${qs}`, { cache: 'no-store' })
       if (!res.ok) return
       const data = await res.json()
-      if (data.tournaments) setTournaments(data.tournaments)
+      if (data.hash) listHashRef.current = data.hash
+      if (data.unchanged) return
+      if (Array.isArray(data.tournaments)) {
+        setTournaments(data.tournaments)
+        setSelectedTournament((prev: any) => {
+          if (!prev?._id || showResults) return prev
+          const updatedMatch = data.tournaments.find((t: any) => t._id === prev._id)
+          return updatedMatch || prev
+        })
+      }
     } catch (e) {
       console.error('Failed to fetch tournaments:', e)
     } finally {
+      inFlightFetchRef.current = false
       setLoading(false)
     }
-  }
+  }, [user?.id, showResults])
 
   useEffect(() => {
-    fetchTournaments()
-    const interval = setInterval(fetchTournaments, 5000)
-    return () => clearInterval(interval)
-  }, [user?.id])
+    fetchTournaments(false)
+    const interval = setInterval(() => fetchTournaments(true), 8000)
+    const onVis = () => {
+      if (document.visibilityState === 'visible') fetchTournaments(true)
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [fetchTournaments])
 
-  // Auto-detect invite or tournamentId from URL query param or arena-navigate event
+  // Auto-detect invite/roomCode or tournamentId from URL query param or notification click
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      const applyInviteParam = async (detail?: any) => {
-        const params = new URLSearchParams(window.location.search)
-        const invite = detail?.invite || params.get('invite')
-        const tId = detail?.tournamentId || params.get('tournamentId')
+    if (typeof window === 'undefined' || !user?.id) return
 
-        if (!tId && !invite) return
+    const applyInviteParam = async (detail?: any) => {
+      const params = new URLSearchParams(window.location.search)
+      const invite = detail?.invite || detail?.roomCode || params.get('invite') || params.get('roomCode')
+      const tId = detail?.tournamentId || params.get('tournamentId')
 
-        let found = tournaments.find(t => (tId && t._id === tId) || (invite && t.inviteCode?.toUpperCase() === invite.toUpperCase()))
+      if (!tId && !invite) return
+      if (invite && !invite.toUpperCase().startsWith('TRN-') && !tId) return
 
-        // If not found in current state, fetch it from API
-        if (!found) {
-          try {
-            const queryParam = invite ? `invite=${encodeURIComponent(invite)}` : `id=${encodeURIComponent(tId!)}`
-            const res = await fetch(`/api/arena/tournaments?${queryParam}`)
-            const data = await res.json()
-            if (data.tournament) {
-              found = data.tournament
-            }
-          } catch (e) {
-            console.error('Error fetching tournament invite:', e)
+      const inviteKey = `${tId || ''}:${invite || ''}`
+      if (!detail && handledInviteRef.current === inviteKey) return
+      handledInviteRef.current = inviteKey
+
+      let found = tournaments.find(
+        (t) => (tId && t._id === tId) || (invite && t.inviteCode?.toUpperCase() === String(invite).toUpperCase())
+      )
+
+      if (!found) {
+        try {
+          const queryParam = tId
+            ? `id=${encodeURIComponent(tId)}&userId=${encodeURIComponent(user.id)}`
+            : `invite=${encodeURIComponent(invite!)}&userId=${encodeURIComponent(user.id)}`
+          const res = await fetch(`/api/arena/tournaments?${queryParam}`)
+          const data = await res.json()
+          if (data.tournament) {
+            found = data.tournament
           }
+        } catch (e) {
+          console.error('Error fetching tournament invite:', e)
         }
+      }
 
-        if (found) {
-          const isParticipant = found.participants?.some((p: any) => p.userId === user?.id)
-          if (isParticipant) {
-            setSelectedTournament(found)
-            if (found.status === 'active') {
-              setShowGameMode(true)
-              setActiveTab('playing')
-            } else {
-              setActiveTab('my-tournaments')
-            }
-            return
-          }
-
-          // Non-participant: If public room, join immediately with NO password
-          if (!found.isPrivate && !found.hasPassword) {
-            await handleJoinTournament(found)
-            return
-          }
-
-          // Private room with password: prompt password modal
-          setPasswordPromptTournament(found)
-          setEnteredPassword("")
-          setPasswordError(null)
+      if (found) {
+        const isParticipant = found.participants?.some((p: any) => p.userId === user.id)
+        if (isParticipant) {
+          setSelectedTournament(found)
+          setShowGameMode(true)
+          setActiveTab('playing')
           return
         }
 
-        // If tournament was not found and invite string exists, open join code modal as fallback
-        if (invite && !showGameMode) {
-          setJoinInviteCode(invite)
-          setShowCodeJoinModal(true)
+        if (!found.isPrivate && !found.hasPassword) {
+          await handleJoinTournament(found)
+          return
         }
+
+        setPasswordPromptTournament(found)
+        setEnteredPassword("")
+        setPasswordError(null)
+        return
       }
 
-      applyInviteParam()
-
-      const handleArenaNav = (e: any) => {
-        applyInviteParam(e.detail)
+      if (invite && !showGameMode) {
+        setJoinInviteCode(invite)
+        setShowCodeJoinModal(true)
       }
-      window.addEventListener('arena-navigate', handleArenaNav)
-      return () => window.removeEventListener('arena-navigate', handleArenaNav)
     }
+
+    applyInviteParam()
+
+    const handleArenaNav = (e: any) => {
+      applyInviteParam(e.detail)
+    }
+    window.addEventListener('arena-navigate', handleArenaNav)
+    return () => window.removeEventListener('arena-navigate', handleArenaNav)
   }, [tournaments.length, user?.id])
 
   const handleCopyInviteLink = (tournament: any) => {
@@ -259,6 +288,10 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
           customRules: '',
         })
         setShowCreateForm(false)
+        listHashRef.current = ''
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('notifications-refresh'))
+        }
         await fetchTournaments()
         setActiveTab('my-tournaments')
       } else {
@@ -400,9 +433,8 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
     }
   }
 
-  // Host Only: Start tournament early
+  // Host Only: Start simultaneous tournament now
   const handleHostStartTournament = async (tournamentId: string) => {
-    if (!confirm("Are you sure you want to start this tournament now with current players?")) return
     setActionLoading(tournamentId)
     try {
       const res = await fetch('/api/arena/tournaments', {
@@ -415,9 +447,11 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
         })
       })
       const data = await res.json()
-      if (data.success) {
-        await fetchTournaments()
+      if (data.success && data.tournament) {
+        setSelectedTournament(data.tournament)
+        setShowGameMode(true)
         setActiveTab('playing')
+        await fetchTournaments()
       } else {
         alert(data.error || 'Failed to start tournament')
       }
@@ -430,7 +464,7 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
 
   // Host Only: Cancel tournament
   const handleHostCancelTournament = async (tournamentId: string) => {
-    if (!confirm("Cancel and delete this tournament? This cannot be undone.")) return
+    if (!confirm("Cancel and remove this tournament room? This cannot be undone.")) return
     setActionLoading(tournamentId)
     try {
       const res = await fetch('/api/arena/tournaments', {
@@ -444,6 +478,8 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
       })
       const data = await res.json()
       if (data.success) {
+        setTournaments(prev => prev.filter(t => t._id !== tournamentId))
+        listHashRef.current = ''
         await fetchTournaments()
       } else {
         alert(data.error || 'Failed to cancel tournament')
@@ -455,32 +491,27 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
     }
   }
 
-  const handleMatchComplete = async () => {
-    await fetchTournaments()
-    const tId = selectedTournament?._id
-    if (tId) {
-      try {
-        const res = await fetch(`/api/arena/tournaments?id=${tId}`)
-        const data = await res.json()
-        if (data.tournament) {
-          setSelectedTournament(data.tournament)
-          if (data.tournament.status === 'finished' || data.tournament.isDestroyed) {
-            setShowGameMode(false)
-            setShowResults(true)
-            await fetchTournaments()
-          }
-        }
-      } catch (err) {
-        console.error('Error refreshing completed tournament:', err)
-      }
+  const handleTournamentCompleted = useCallback(async (completedSnapshot: TournamentRoomState | any) => {
+    setShowGameMode(false)
+    if (completedSnapshot?._id) {
+      setTournaments(prev => prev.filter(t => t._id !== completedSnapshot._id))
+      setCompletedHistory(prev => {
+        const filtered = prev.filter(x => x._id !== completedSnapshot._id)
+        return [completedSnapshot, ...filtered].slice(0, 5)
+      })
     }
-  }
+    listHashRef.current = ''
+    setSelectedTournament(completedSnapshot)
+    setShowResults(true)
+    setActiveTab('browse')
+    await fetchTournaments()
+  }, [fetchTournaments])
 
-  // Get filtered tournaments
+  // Get filtered tournaments (completed rooms are automatically removed from active lists)
   const myTournaments = tournaments.filter(t => t.participants?.some((p: any) => p.userId === user?.id))
   const activeTournaments = tournaments.filter(t => t.status === 'open' && !myTournaments.includes(t))
   const activePlaying = tournaments.filter(t => t.status === 'active' && myTournaments.includes(t))
-  const finished = tournaments.filter(t => t.status === 'finished' && myTournaments.includes(t))
+  const finished = completedHistory
 
   const getParticipationStatus = (tournament: any) => {
     if (tournament.status === 'open') return 'Registration Open'
@@ -1113,11 +1144,12 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
                               setShowResults(true)
                             } else {
                               setShowGameMode(true)
+                              setActiveTab('playing')
                             }
                           }}
                           className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold h-8"
                         >
-                          <Play className="w-3.5 h-3.5 mr-1" /> Open Bracket
+                          <Play className="w-3.5 h-3.5 mr-1" /> {tournament.status === 'active' ? 'Enter Live Game' : 'Open Room'}
                         </Button>
                       </div>
                     </div>
@@ -1155,14 +1187,14 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
                                   <Bot className="w-3 h-3 mr-1" /> Fill AI Bots & Start
                                 </Button>
 
-                                {tournament.participants?.length >= 2 && (
+                                {(tournament.participants?.length >= 2 || tournament.rules?.allowBots) && (
                                   <Button
                                     size="sm"
                                     onClick={() => handleHostStartTournament(tournament._id)}
                                     disabled={actionLoading === tournament._id}
                                     className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold h-7 px-2.5"
                                   >
-                                    <Play className="w-3 h-3 mr-1" /> Start Now ({tournament.participants.length} Players)
+                                    <Play className="w-3 h-3 mr-1" /> Start Now ({tournament.participants?.length || 1} Players)
                                   </Button>
                                 )}
                               </>
@@ -1209,7 +1241,8 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
               <TournamentGame
                 tournament={selectedTournament || activePlaying[0]}
                 user={user}
-                onMatchComplete={handleMatchComplete}
+                onTournamentComplete={handleTournamentCompleted}
+                onRefreshList={() => fetchTournaments(false)}
                 onLeave={() => {
                   setShowGameMode(false)
                   setSelectedTournament(null)

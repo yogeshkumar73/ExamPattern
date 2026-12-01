@@ -84,7 +84,10 @@ const BOT_UA_TOKENS = [
 
 function isBotUa(ua: string): boolean {
   if (!ua) return false;
-  const lower = ua.toLowerCase();
+  const trimmed = ua.trim();
+  if (!trimmed) return false;
+  if (trimmed.length < 8 || /^bot$/i.test(trimmed)) return true;
+  const lower = trimmed.toLowerCase();
   return BOT_UA_TOKENS.some((token) => lower.includes(token));
 }
 

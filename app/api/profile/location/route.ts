@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
+import mongoose from "mongoose";
 import dbConnect from "@/lib/mongodb";
 import User from "@/models/User";
-import { resolveRealLocation } from "@/lib/services/geoService";
+import {
+  resolveRealLocation,
+  isValidPublicIp,
+  normalizeIp,
+  extractBrowserIpHeader,
+} from "@/lib/services/geoService";
 
 // Helper for HTTP/2 headers
 function getHttp2Headers() {
@@ -13,22 +19,34 @@ function getHttp2Headers() {
   };
 }
 
-// GET: Detect real client location from IP and optionally update user profile
+function buildUserQuery(userId?: string | null, email?: string | null) {
+  if (userId) {
+    if (mongoose.isValidObjectId(userId)) {
+      return { _id: userId };
+    }
+    return { $or: [{ customId: userId }, { email: userId }] };
+  }
+  return { email };
+}
+
+// GET: Detect real client location from browser IP (or request headers) and optionally update user profile
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const userId = searchParams.get("userId");
     const email = searchParams.get("email");
     const autoPersist = searchParams.get("persist") !== "false";
+    const queryBrowserIp = searchParams.get("browserIp") || extractBrowserIpHeader(req);
+    const validBrowserIp = isValidPublicIp(queryBrowserIp) ? normalizeIp(queryBrowserIp) : undefined;
 
-    // 1. Resolve real client location using IP address
-    const geo = await resolveRealLocation(req);
+    // 1. Resolve real client location using browser IP address
+    const geo = await resolveRealLocation(req, validBrowserIp);
 
-    // 2. If user identifier provided, persist real location to database
+    // 2. If user identifier provided, persist real location to that user's database record
     if ((userId || email) && autoPersist) {
       try {
         await dbConnect();
-        const query: any = userId ? { _id: userId } : { email };
+        const query = buildUserQuery(userId, email);
 
         await User.updateOne(query, {
           $set: {
@@ -60,6 +78,7 @@ export async function GET(req: NextRequest) {
           countryCode: geo.countryCode,
           locationFormatted: geo.locationFormatted,
           isLocationVerified: true,
+          source: geo.source,
         },
       },
       {
@@ -90,11 +109,11 @@ export async function GET(req: NextRequest) {
   }
 }
 
-// POST: Explicitly sync or update user location with IP verification
+// POST: Explicitly sync or update user location with browser IP verification
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json().catch(() => ({}));
-    const { userId, email, manualCity, manualCountry, manualCountryCode } = body;
+    const { userId, email, manualCity, manualCountry, manualCountryCode, browserIp, ip } = body;
 
     if (!userId && !email) {
       return NextResponse.json(
@@ -103,8 +122,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Resolve real location via IP
-    const geo = await resolveRealLocation(req);
+    const candidateIp = browserIp || ip || extractBrowserIpHeader(req);
+    const validBrowserIp = isValidPublicIp(candidateIp) ? normalizeIp(candidateIp) : undefined;
+
+    // Resolve real location via browser IP
+    const geo = await resolveRealLocation(req, validBrowserIp);
 
     const finalCity = (manualCity || geo.city || "Kanpur").trim();
     const finalCountry = (manualCountry || geo.country || "India").trim();
@@ -112,7 +134,7 @@ export async function POST(req: NextRequest) {
     const finalFormatted = `${finalCity}, ${finalCountryCode}`;
 
     await dbConnect();
-    const query: any = userId ? { _id: userId } : { email };
+    const query = buildUserQuery(userId, email);
 
     const updatedUser = await User.findOneAndUpdate(
       query,
@@ -151,6 +173,7 @@ export async function POST(req: NextRequest) {
           countryCode: updatedUser.countryCode,
           locationFormatted: updatedUser.locationFormatted || finalFormatted,
           isLocationVerified: true,
+          source: geo.source,
         },
       },
       { status: 200, headers: getHttp2Headers() }

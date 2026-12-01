@@ -17,14 +17,30 @@ def analyze_service_telemetry(traffic_samples, failures):
     Process telemetry samples using NumPy and Pandas.
     """
     if not traffic_samples:
-        traffic_samples = [
-            {"latencyMs": 12.0, "isSuccess": True, "service": "game-engine", "statusCode": 200, "timestamp": 1000},
-            {"latencyMs": 18.0, "isSuccess": True, "service": "duel-matchmaking", "statusCode": 200, "timestamp": 1001},
-            {"latencyMs": 24.0, "isSuccess": True, "service": "tournament-multicast", "statusCode": 200, "timestamp": 1002},
-            {"latencyMs": 35.0, "isSuccess": True, "service": "rag-custom-exam", "statusCode": 200, "timestamp": 1003},
-            {"latencyMs": 14.0, "isSuccess": True, "service": "unicast-chat", "statusCode": 200, "timestamp": 1004},
-            {"latencyMs": 8.0, "isSuccess": True, "service": "leaderboard-sync", "statusCode": 200, "timestamp": 1005},
-        ]
+        total_failures = len(failures) if failures else 0
+        health_score = max(0.0, round(100.0 - min(60.0, total_failures * 8.0), 1))
+        return {
+            "engine": "NumPy 2.4 + Pandas 3.1",
+            "healthScore": health_score,
+            "uptimePct": 100.0 if total_failures == 0 else max(0.0, round(100.0 - min(50.0, total_failures * 5.0), 2)),
+            "errorRatePct": 0.0 if total_failures == 0 else 100.0,
+            "qps": 0.0,
+            "totalSamplesAnalyzed": 0,
+            "totalFailuresLogged": total_failures,
+            "latency": {
+                "mean": 0.0,
+                "stdDev": 0.0,
+                "variance": 0.0,
+                "p50": 0.0,
+                "p90": 0.0,
+                "p95": 0.0,
+                "p99": 0.0,
+                "ewma": 0.0,
+            },
+            "serviceBreakdown": [],
+            "anomaliesDetected": 0,
+            "anomalySamples": [],
+        }
 
     df = pd.DataFrame(traffic_samples)
 
@@ -95,9 +111,9 @@ def analyze_service_telemetry(traffic_samples, failures):
     # Estimate Current QPS based on timestamps span
     if 'timestamp' in df.columns and len(df) > 1:
         time_span = (df['timestamp'].max() - df['timestamp'].min()) / 1000.0
-        qps = round(total_samples / max(1.0, time_span), 1)
+        qps = round(total_samples / max(1.0, time_span), 2)
     else:
-        qps = 48.5
+        qps = float(total_samples)
 
     result = {
         "engine": "NumPy 2.4 + Pandas 3.1",

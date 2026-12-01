@@ -220,17 +220,27 @@ export function ArenaChat({ user }: ArenaChatProps) {
     loadHistory();
     setOnline(['AlgoMaster', 'CodeNinja', 'MathGenius']);
 
-    // Real-time polling
+    // Real-time incremental polling (pauses when tab is hidden to save bandwidth)
     const pollInterval = setInterval(async () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       try {
         if (isUnicast) {
+          const sinceParam = lastTimestampRef.current
+            ? `&since=${encodeURIComponent(lastTimestampRef.current)}&minimal=1`
+            : `&minimal=1`;
           const res = await fetch(
-            `/api/arena/unicast-chat?userId=${encodeURIComponent(user.id)}&friendId=${encodeURIComponent(activeFriend._id)}`
+            `/api/arena/unicast-chat?userId=${encodeURIComponent(user.id)}&friendId=${encodeURIComponent(activeFriend._id)}${sinceParam}`
           );
           if (!isMounted || !res.ok) return;
           const data = await res.json();
-          if (Array.isArray(data.messages)) {
-            setMessages(data.messages);
+          if (Array.isArray(data.messages) && data.messages.length > 0) {
+            setMessages(prev => {
+              const existingIds = new Set(prev.map(m => m.id));
+              const newOnes = data.messages.filter((m: Message) => !existingIds.has(m.id));
+              if (newOnes.length === 0) return prev;
+              return [...prev, ...newOnes];
+            });
+            lastTimestampRef.current = data.messages[data.messages.length - 1].timestamp;
           }
         } else {
           if (!lastTimestampRef.current) return;
@@ -250,7 +260,7 @@ export function ArenaChat({ user }: ArenaChatProps) {
           }
         }
       } catch {}
-    }, isUnicast ? 2500 : 1200);
+    }, isUnicast ? 1200 : 1200);
 
     return () => {
       isMounted = false;

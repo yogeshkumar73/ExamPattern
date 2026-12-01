@@ -41,6 +41,8 @@ import {
   Gift,
   GraduationCap,
   Home as HomeIcon,
+  Film,
+  Search,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -241,10 +243,10 @@ useEffect(() => {
         const data = await response.json();
 
         if (data?.success === true && data?.user) {
-          const adminToken = generateSessionToken(data.user.id || "admin-master", data.user.email || "admin@aurastudy.ai", "admin").token;
+          const signedAdminToken = data.user.adminToken || generateSessionToken(data.user.id || "admin-master", data.user.email || "admin@aurastudy.ai", "admin").token;
           storeSession({
-            user: data.user,
-            token: adminToken,
+            user: { ...data.user, adminToken: signedAdminToken },
+            token: signedAdminToken,
             role: data.user.role || "admin",
             isAdmin: true,
           });
@@ -483,6 +485,12 @@ const currentIndex = useMemo(
                 </MenubarItem>
                 <MenubarItem onClick={() => setStep("guider")} className="cursor-pointer gap-2 font-bold text-green-500 hover:text-green-600">
                   <Sparkles className="h-4 w-4" /> AI Guider
+                </MenubarItem>
+                <MenubarItem onClick={() => setStep("manim")} className="cursor-pointer gap-2 font-bold text-cyan-500 hover:text-cyan-400">
+                  <Film className="h-4 w-4" /> PDF to Manim Video
+                </MenubarItem>
+                <MenubarItem onClick={() => setStep("brave-search")} className="cursor-pointer gap-2 font-bold text-orange-500 hover:text-orange-400">
+                  <Search className="h-4 w-4" /> Brave ML Pattern Search
                 </MenubarItem>
               </MenubarContent>
             </MenubarMenu>
@@ -728,6 +736,28 @@ const currentIndex = useMemo(
                       onClick={() => { setStep("guider"); setIsMobileMenuOpen(false); }}
                     >
                       <Sparkles className="h-4 w-4" /> AI Guider Agent
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      className={`w-full justify-start gap-3 h-11 text-sm font-bold rounded-xl transition-all ${
+                        currentStep === "manim"
+                          ? "bg-cyan-500/15 border border-cyan-500/25 text-cyan-400 font-black shadow-xs"
+                          : "text-cyan-500 hover:text-cyan-400 hover:bg-cyan-500/10"
+                      }`}
+                      onClick={() => { setStep("manim"); setIsMobileMenuOpen(false); }}
+                    >
+                      <Film className="h-4 w-4" /> PDF to Manim Video
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      className={`w-full justify-start gap-3 h-11 text-sm font-bold rounded-xl transition-all ${
+                        currentStep === "brave-search"
+                          ? "bg-orange-500/15 border border-orange-500/25 text-orange-400 font-black shadow-xs"
+                          : "text-orange-500 hover:text-orange-400 hover:bg-orange-500/10"
+                      }`}
+                      onClick={() => { setStep("brave-search"); setIsMobileMenuOpen(false); }}
+                    >
+                      <Search className="h-4 w-4" /> Brave ML Pattern Search
                     </Button>
                   </div>
 

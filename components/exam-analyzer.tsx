@@ -42,6 +42,8 @@ import { StudentProfile } from "@/components/student-profile"
 import { DeveloperSection } from "@/components/developer-section"
 import { SmartLab } from "@/components/smart-lab"
 import { GuiderAgent } from "@/components/guider-agent"
+import { ManimVideoStudio } from "@/components/manim-video-studio"
+import { BraveMlSearchStudio } from "@/components/brave-ml-search-studio"
 import { BattleArena } from "@/components/battle-arena/battle-arena"
 import { StudentArenaRequest } from "@/components/student-arena-request"
 import { Spinner } from "@/components/ui/spinner"
@@ -281,6 +283,8 @@ export default function ExamAnalyzer() {
   if (currentStep === "developer") return <DeveloperSection />
   if (currentStep === "lab") return <SmartLab />
   if (currentStep === "guider") return <GuiderAgent />
+  if (currentStep === "manim") return <ManimVideoStudio />
+  if (currentStep === "brave-search") return <BraveMlSearchStudio />
   if (currentStep === "feedback") return <FeedbackSection />
   if (currentStep === "community-join") return <WhatsAppCommunity />
   if (currentStep === "arena") {

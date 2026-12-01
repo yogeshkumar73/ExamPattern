@@ -97,6 +97,22 @@ export async function runNumPyPandasAnalysis(
 }
 
 function computeTypeScriptFallback(samples: TrafficSample[], failures: FailureRecord[]): AnalyticsResult {
+  if (samples.length === 0) {
+    const failCount = failures.length
+    return {
+      engine: 'TypeScript Telemetry Fallback',
+      healthScore: Math.max(0, Number((100 - Math.min(60, failCount * 8)).toFixed(1))),
+      uptimePct: failCount === 0 ? 100 : Math.max(0, Number((100 - Math.min(50, failCount * 5)).toFixed(2))),
+      errorRatePct: failCount === 0 ? 0 : 100,
+      qps: 0,
+      totalSamplesAnalyzed: 0,
+      totalFailuresLogged: failCount,
+      latency: { mean: 0, stdDev: 0, variance: 0, p50: 0, p90: 0, p95: 0, p99: 0, ewma: 0 },
+      serviceBreakdown: [],
+      anomaliesDetected: 0,
+      anomalySamples: [],
+    }
+  }
   const data = samples.length > 0 ? samples : [
     { latencyMs: 12, isSuccess: true, service: 'game-engine', statusCode: 200, timestamp: Date.now() },
     { latencyMs: 18, isSuccess: true, service: 'duel-matchmaking', statusCode: 200, timestamp: Date.now() },

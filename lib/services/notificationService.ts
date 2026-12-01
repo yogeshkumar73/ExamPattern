@@ -1,5 +1,6 @@
 import Notification from '@/models/Notification';
 import User from '@/models/User';
+import type { NotificationCategory, NotificationPriority } from '@/lib/types/social';
 
 export interface CreateNotificationParams {
   userId: string;
@@ -11,12 +12,22 @@ export interface CreateNotificationParams {
   senderEmail?: string;
   title: string;
   message: string;
-  category?: 'message' | 'direct_message' | 'study_invite' | 'battle_challenge' | 'achievement' | 'General' | 'system';
-  priority?: 'low' | 'normal' | 'high' | 'urgent';
+  category?: NotificationCategory;
+  priority?: NotificationPriority;
   actionUrl?: string;
 }
 
-export async function createNotification(params: CreateNotificationParams | any, oldTitle?: string, oldMessage?: string, oldCategory = 'General') {
+export interface NotificationLookupTarget {
+  userId?: string;
+  email?: string;
+}
+
+export async function createNotification(
+  params: CreateNotificationParams | any,
+  oldTitle?: string,
+  oldMessage?: string,
+  oldCategory = 'General'
+) {
   try {
     // Backwards-compatibility with legacy 4-arg signature (userId, title, message, category)
     if (typeof params === 'string') {
@@ -63,31 +74,45 @@ export async function createNotification(params: CreateNotificationParams | any,
   }
 }
 
-export async function getNotificationsForUser(identifier: string, unreadOnly = false) {
+function buildTargetFilters(target: string | NotificationLookupTarget): Record<string, any>[] {
+  const userId = typeof target === 'string' ? target : target.userId;
+  const email = typeof target === 'string' ? undefined : target.email;
+
+  const filters: Record<string, any>[] = [];
+  if (userId && userId !== 'student-guest') {
+    filters.push({ userId });
+    filters.push({ recipientEmail: userId });
+  }
+  if (email) {
+    filters.push({ recipientEmail: email });
+    filters.push({ userId: email });
+  }
+  return filters;
+}
+
+export async function getNotificationsForUser(
+  target: string | NotificationLookupTarget,
+  unreadOnly = false
+) {
   try {
     const twelveHoursAgo = new Date(Date.now() - 12 * 60 * 60 * 1000);
+    const targetFilters = buildTargetFilters(target);
 
-    // 1. Automatically delete all notifications older than 12 hours
-    await Notification.deleteMany({ createdAt: { $lt: twelveHoursAgo } }).catch(() => {});
+    if (targetFilters.length === 0) {
+      return [];
+    }
 
-    // 2. Automatically delete seen / read notifications for this user
+    // Remove read notifications strictly belonging to this user (never touch 'all' broadcasts)
     await Notification.deleteMany({
-      $or: [
-        { userId: identifier },
-        { recipientEmail: identifier },
-      ],
+      $or: targetFilters,
       isRead: true,
     }).catch(() => {});
 
-    // 3. Return only fresh (< 12 hours) and unread (unseen) notifications
+    // Return only fresh (< 12 hours) and unread (unseen) notifications
     const query: any = {
-      $or: [
-        { userId: identifier },
-        { recipientEmail: identifier },
-        { userId: 'all' },
-      ],
+      $or: [...targetFilters, { userId: 'all' }],
       createdAt: { $gte: twelveHoursAgo },
-      isRead: false,
+      ...(unreadOnly ? { isRead: false } : { isRead: false }),
     };
 
     return await Notification.find(query).sort({ createdAt: -1 }).limit(100).lean();
@@ -107,14 +132,14 @@ export async function markNotificationRead(notificationId: string) {
   }
 }
 
-export async function markAllNotificationsRead(identifier: string) {
+export async function markAllNotificationsRead(target: string | NotificationLookupTarget) {
   try {
-    // Automatically delete all seen notifications for this user
+    const targetFilters = buildTargetFilters(target);
+    if (targetFilters.length === 0) return null;
+
+    // Delete all user-specific notifications (never delete global 'all' announcements for other users)
     return await Notification.deleteMany({
-      $or: [
-        { userId: identifier },
-        { recipientEmail: identifier },
-      ],
+      $or: targetFilters,
     });
   } catch (error) {
     console.error('markAllNotificationsRead error:', error);

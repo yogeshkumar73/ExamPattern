@@ -14,19 +14,37 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    // 1. Gather all lazy-managed services
-    const services = lazyServiceManager.getAllServices()
+    const url = new URL(request.url)
+    const reqOrigin = url.origin
+    const knownHash = url.searchParams.get('hash')
+    const forceRecheck = url.searchParams.get('recheck') === '1'
 
-    // 2. Fetch recent failure logs & metrics
+    if (forceRecheck) {
+      await lazyServiceManager.verifyAllServices(reqOrigin, true)
+    } else {
+      await lazyServiceManager.ensureInitialProbes(reqOrigin)
+    }
+
+    const services = lazyServiceManager.getAllServices()
     const failures = failureLogger.getFailures(40)
     const statusCodes = failureLogger.getStatusCodeDistribution()
-    const geoDistribution = failureLogger.getPlatformGeoDistribution()
-
-    // 3. Execute NumPy & Pandas statistical analysis
     const analytics = await runNumPyPandasAnalysis()
+    const geoDistribution = await failureLogger.getRealPlatformGeoDistribution(analytics?.latency?.mean || 0)
+
+    const hash = [
+      services.map((s) => `${s.id}:${s.status}:${s.lastPingMs}:${s.requestsHandled}:${s.failureCount}`).join('|'),
+      failures.length,
+      statusCodes.totalRequests,
+      geoDistribution.reduce((acc, g) => acc + g.users, 0),
+    ].join('#')
+
+    if (knownHash && knownHash === hash) {
+      return NextResponse.json({ success: true, unchanged: true, hash })
+    }
 
     return NextResponse.json({
       success: true,
+      hash,
       timestamp: new Date().toISOString(),
       services,
       failures,
@@ -73,45 +91,81 @@ export async function POST(request: NextRequest) {
     }
     const action = body.action || 'verify-all'
     const serviceId = body.serviceId
+    const reqOrigin = new URL(request.url).origin
 
     switch (action) {
-      case 'verify-all': {
-        const verifyResult = await lazyServiceManager.verifyAllServices()
-        for (const [sId, res] of Object.entries(verifyResult.results)) {
-          failureLogger.recordTraffic({
-            latencyMs: (res as any)?.latencyMs || 8,
-            isSuccess: true,
-            service: sId,
-            statusCode: 200
-          })
+      case 'recheck': {
+        if (serviceId) {
+          const probe = await lazyServiceManager.recheckService(serviceId, reqOrigin, true)
+          const analytics = await runNumPyPandasAnalysis()
+          const failures = failureLogger.getFailures(40)
+          const statusCodes = failureLogger.getStatusCodeDistribution()
+          return NextResponse.json({
+            success: Boolean(probe.service),
+            probe,
+            message: probe.service
+              ? `${probe.service.name}: ${probe.service.status.toUpperCase()} (${probe.latencyMs}ms) — ${probe.details}`
+              : probe.details,
+            services: lazyServiceManager.getAllServices(),
+            failures,
+            statusCodes,
+            analytics,
+          }, { status: probe.service ? 200 : 404 })
         }
+        // Fallback to checking all services when no serviceId specified
+        const verifyResult = await lazyServiceManager.verifyAllServices(reqOrigin, true)
         const analytics = await runNumPyPandasAnalysis()
+        const failures = failureLogger.getFailures(40)
+        const statusCodes = failureLogger.getStatusCodeDistribution()
+        const geoDistribution = await failureLogger.getRealPlatformGeoDistribution(analytics?.latency?.mean || 0)
         return NextResponse.json({
           success: true,
-          message: `Successfully verified ${verifyResult.verifiedCount} platform services.`,
+          message: `Rechecked ${verifyResult.verifiedCount} services: ${verifyResult.healthyCount} operational, ${verifyResult.degradedCount} degraded, ${verifyResult.failedCount} failed.`,
           services: lazyServiceManager.getAllServices(),
           verifyResult,
+          failures,
+          statusCodes,
+          geoDistribution,
+          analytics,
+        })
+      }
+
+      case 'verify-all': {
+        const verifyResult = await lazyServiceManager.verifyAllServices(reqOrigin, true)
+        const analytics = await runNumPyPandasAnalysis()
+        const failures = failureLogger.getFailures(40)
+        const statusCodes = failureLogger.getStatusCodeDistribution()
+        const geoDistribution = await failureLogger.getRealPlatformGeoDistribution(analytics?.latency?.mean || 0)
+        return NextResponse.json({
+          success: true,
+          message: `Checked ${verifyResult.verifiedCount} platform services: ${verifyResult.healthyCount} operational${verifyResult.degradedCount ? `, ${verifyResult.degradedCount} degraded` : ''}${verifyResult.failedCount ? `, ${verifyResult.failedCount} failed` : ''}.`,
+          services: lazyServiceManager.getAllServices(),
+          verifyResult,
+          failures,
+          statusCodes,
+          geoDistribution,
           analytics
         })
       }
 
       case 'warmup': {
         if (!serviceId) {
-          // Warm up all services
-          for (const svc of lazyServiceManager.getAllServices()) {
-            lazyServiceManager.warmupService(svc.id)
-          }
+          await lazyServiceManager.verifyAllServices(reqOrigin, true)
+          const analytics = await runNumPyPandasAnalysis()
           return NextResponse.json({
             success: true,
-            message: 'All services warmed up into active operational state.',
-            services: lazyServiceManager.getAllServices()
+            message: 'All services warmed up and verified live.',
+            services: lazyServiceManager.getAllServices(),
+            analytics,
           })
         }
-        const ok = lazyServiceManager.warmupService(serviceId)
+        const ok = await lazyServiceManager.warmupService(serviceId, reqOrigin)
+        const analytics = await runNumPyPandasAnalysis()
         return NextResponse.json({
-          success: ok,
-          message: ok ? `Service '${serviceId}' warmed up and ready.` : `Service '${serviceId}' not found.`,
-          services: lazyServiceManager.getAllServices()
+          success: Boolean(lazyServiceManager.getService(serviceId)),
+          message: ok ? `Service '${serviceId}' warmed up and verified operational.` : `Service '${serviceId}' probe returned degraded/failed.`,
+          services: lazyServiceManager.getAllServices(),
+          analytics,
         })
       }
 
@@ -122,7 +176,7 @@ export async function POST(request: NextRequest) {
         const ok = lazyServiceManager.setLazyStandby(serviceId)
         return NextResponse.json({
           success: ok,
-          message: ok ? `Service '${serviceId}' placed into lazy standby (memory trimmed).` : `Service '${serviceId}' not found.`,
+          message: ok ? `Service '${serviceId}' placed into lazy standby.` : `Service '${serviceId}' not found.`,
           services: lazyServiceManager.getAllServices()
         })
       }
@@ -131,11 +185,17 @@ export async function POST(request: NextRequest) {
         if (!serviceId) {
           return NextResponse.json({ success: false, error: 'serviceId is required for restart' }, { status: 400 })
         }
-        const ok = lazyServiceManager.restartService(serviceId)
+        const ok = await lazyServiceManager.restartService(serviceId, reqOrigin)
+        const analytics = await runNumPyPandasAnalysis()
+        const failures = failureLogger.getFailures(40)
+        const statusCodes = failureLogger.getStatusCodeDistribution()
         return NextResponse.json({
           success: ok,
-          message: ok ? `Service '${serviceId}' restarted successfully.` : `Service '${serviceId}' not found.`,
-          services: lazyServiceManager.getAllServices()
+          message: ok ? `Service '${serviceId}' reset and re-verified.` : `Service '${serviceId}' not found.`,
+          services: lazyServiceManager.getAllServices(),
+          failures,
+          statusCodes,
+          analytics,
         })
       }
 

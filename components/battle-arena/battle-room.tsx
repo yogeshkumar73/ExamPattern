@@ -142,11 +142,13 @@ export function BattleRoom({ config, user, onBattleEnd }: BattleRoomProps) {
     } catch(e) {}
   }, [user?.id]);
 
-  // Real-time Duel State Sync & Opponent Score Polling
+  // Real-time Duel State Sync & Opponent Score Polling (real multi-user 1v1 only)
   useEffect(() => {
     if (!config.duelId || !user?.id) return
+    const bothFinished = phase === 'finished' && opponentStatus === 'finished'
 
-    const syncDuelState = async () => {
+    const syncDuelState = async (force = false) => {
+      if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       try {
         const res = await fetch('/api/arena/duel', {
           method: 'POST',
@@ -192,20 +194,30 @@ export function BattleRoom({ config, user, onBattleEnd }: BattleRoomProps) {
       } catch (_) {}
     }
 
-    syncDuelState()
-    const syncInterval = setInterval(syncDuelState, 2500)
+    syncDuelState(phase === 'finished')
+    if (bothFinished) return
+    const syncInterval = setInterval(() => syncDuelState(false), 3000)
     return () => clearInterval(syncInterval)
-  }, [config.duelId, user?.id, playerScore, totalAnswered, playerCorrect, phase, config.mode, config.difficulty, questions.length, duelRound])
+  }, [config.duelId, user?.id, playerScore, totalAnswered, playerCorrect, phase, opponentStatus, config.mode, config.difficulty, questions.length, duelRound])
 
   // Load questions — unified hybrid engine handles all fallback internally
   useEffect(() => {
     const load = async () => {
       try {
-        // Determine actual mode (mixed picks random from all modes including topicdoc and color)
+        // Determine actual mode; for shared real-user duels with 'mixed', derive deterministically from duelId
         const modes = ['coding', 'puzzle', 'math', 'gk', 'prediction', 'topicdoc', 'color']
-        const mode = config.mode === 'mixed'
-          ? modes[Math.floor(Math.random() * modes.length)]
-          : config.mode
+        let mode = config.mode
+        if (config.mode === 'mixed') {
+          if (config.duelId) {
+            let hash = 0
+            for (let i = 0; i < config.duelId.length; i++) {
+              hash = (hash * 31 + config.duelId.charCodeAt(i)) >>> 0
+            }
+            mode = modes[(hash + duelRound) % modes.length]
+          } else {
+            mode = modes[Math.floor(Math.random() * modes.length)]
+          }
+        }
 
         // Build exclude_ids to prevent repeating answered questions (keep last 100 to avoid giant URLs)
         const excludeParam = answeredIdsRef.current.size > 0
