@@ -25,6 +25,13 @@ interface DuelRoom {
   round: number;
 }
 
+const SAFE_AVATAR_MAX_CHARS = 32_000;
+
+function sanitizeAvatar(url: unknown): string {
+  if (typeof url !== "string") return "";
+  return url.length <= SAFE_AVATAR_MAX_CHARS ? url : "";
+}
+
 const activeDuels = new Map<string, DuelRoom>();
 
 function isRealUserId(id?: string | null): boolean {
@@ -53,7 +60,7 @@ function cleanExpiredDuels() {
 async function loadDuelFromDb(duelId: string): Promise<DuelRoom | null> {
   try {
     await dbConnect();
-    const battle = (await Battle.findOne({ roomId: duelId }).lean()) as any;
+    const battle = (await Battle.findOne({ roomId: duelId }).maxTimeMS(5000).lean()) as any;
     if (!battle) return null;
 
     const parts: Record<string, DuelParticipant> = {};
@@ -62,7 +69,7 @@ async function loadDuelFromDb(duelId: string): Promise<DuelRoom | null> {
       parts[p.userId] = {
         userId: p.userId,
         name: p.name || "Student",
-        avatar: p.avatar || "",
+        avatar: sanitizeAvatar(p.avatar),
         score: Number(p.score) || 0,
         answered: Number(p.totalAnswers) || 0,
         correct: Number(p.correctAnswers) || 0,
@@ -163,6 +170,7 @@ export async function POST(req: NextRequest) {
     let room = activeDuels.get(duelId) || (await loadDuelFromDb(duelId));
 
     if (action === "create") {
+      const safeAvatar = sanitizeAvatar(avatar);
       room = {
         duelId,
         mode: mode || "math",
@@ -172,7 +180,7 @@ export async function POST(req: NextRequest) {
           [userId]: {
             userId,
             name: name || "Student",
-            avatar: avatar || "",
+            avatar: safeAvatar,
             score: 0,
             answered: 0,
             correct: 0,
@@ -201,7 +209,7 @@ export async function POST(req: NextRequest) {
                 {
                   userId,
                   name: name || "Student",
-                  avatar: avatar || "",
+                  avatar: safeAvatar,
                   score: 0,
                   correctAnswers: 0,
                   totalAnswers: 0,
@@ -261,11 +269,19 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "join" || action === "sync") {
+      if (action === "join" && room.status === "expired") {
+        return NextResponse.json(
+          { success: false, expired: true, error: "This duel challenge has expired." },
+          { status: 410 }
+        );
+      }
+
       const existing = room.participants[userId];
+      const safeAvatar = sanitizeAvatar(avatar) || existing?.avatar || "";
       const nextParticipant: DuelParticipant = {
         userId,
         name: name || existing?.name || "Student",
-        avatar: avatar || existing?.avatar || "",
+        avatar: safeAvatar,
         score: typeof score === "number" ? score : existing?.score || 0,
         answered: typeof answered === "number" ? answered : existing?.answered || 0,
         correct: typeof correct === "number" ? correct : existing?.correct || 0,
@@ -288,25 +304,29 @@ export async function POST(req: NextRequest) {
         room.status = "finished";
       }
 
-      // Persist ONLY this user's updated stats atomically to MongoDB Battle
+      // Persist ONLY this user's required duel progress fields atomically to MongoDB Battle
+      const participantUpdateFields: Record<string, any> = {
+        "participants.$[p].score": nextParticipant.score,
+        "participants.$[p].totalAnswers": nextParticipant.answered,
+        "participants.$[p].correctAnswers": nextParticipant.correct,
+        "participants.$[p].finished": nextParticipant.status === "finished",
+        status: toDbBattleStatus(room.status),
+        ...(room.status === "finished" ? { endTime: new Date() } : {}),
+      };
+      if (action === "join") {
+        participantUpdateFields["participants.$[p].name"] = nextParticipant.name;
+        participantUpdateFields["participants.$[p].avatar"] = nextParticipant.avatar;
+      }
+
       try {
         await dbConnect();
         const updatedDb = (await Battle.findOneAndUpdate(
           { roomId: duelId, "participants.userId": userId },
-          {
-            $set: {
-              "participants.$[p].name": nextParticipant.name,
-              "participants.$[p].avatar": nextParticipant.avatar,
-              "participants.$[p].score": nextParticipant.score,
-              "participants.$[p].totalAnswers": nextParticipant.answered,
-              "participants.$[p].correctAnswers": nextParticipant.correct,
-              "participants.$[p].finished": nextParticipant.status === "finished",
-              status: toDbBattleStatus(room.status),
-              ...(room.status === "finished" ? { endTime: new Date() } : {}),
-            },
-          },
+          { $set: participantUpdateFields },
           { arrayFilters: [{ "p.userId": userId }], new: true }
-        ).lean()) as any;
+        )
+          .maxTimeMS(5000)
+          .lean()) as any;
 
         if (!updatedDb) {
           await Battle.findOneAndUpdate(
@@ -343,7 +363,7 @@ export async function POST(req: NextRequest) {
             room.participants[dbP.userId] = {
               userId: dbP.userId,
               name: dbP.name || "Opponent",
-              avatar: dbP.avatar || "",
+              avatar: sanitizeAvatar(dbP.avatar),
               score: Number(dbP.score) || 0,
               answered: Number(dbP.totalAnswers) || 0,
               correct: Number(dbP.correctAnswers) || 0,

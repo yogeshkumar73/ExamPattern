@@ -117,10 +117,10 @@ export async function POST(req: Request) {
             badges: ["🏆 Google Verified Student"],
           });
         } else {
-          // If user exists, update photoUrl if empty
+          // If user exists, update photoUrl if empty (field-only update)
           if (!user.photoUrl && googlePicture) {
             user.photoUrl = googlePicture;
-            await user.save().catch(() => {});
+            await User.updateOne({ _id: user._id }, { $set: { photoUrl: googlePicture } }).catch(() => {});
           }
         }
       } catch (dbErr) {
@@ -187,12 +187,20 @@ export async function POST(req: Request) {
       (user.stream && user.course && String(user.stream).trim() !== "" && String(user.course).trim() !== "")
     );
 
+    const canonicalId = String(user._id || user.id);
+    const safePhoto =
+      typeof user.photoUrl === "string" && user.photoUrl.length <= 32_000
+        ? user.photoUrl
+        : googlePicture;
+
     const safeUser = {
-      id: user._id || user.id,
+      id: canonicalId,
+      _id: canonicalId,
+      userId: canonicalId,
       name: user.name || googleName,
       email: user.email || googleEmail,
       phone: user.phone || "",
-      photoUrl: user.photoUrl || googlePicture,
+      photoUrl: safePhoto,
       branch: user.branch || "",
       bio: user.bio || "",
       stream: user.stream || "",
@@ -204,6 +212,14 @@ export async function POST(req: Request) {
       isLabApproved: user.isLabApproved ?? true,
       status: user.status || "Active",
       points: user.points || 0,
+      xp: user.xp || 0,
+      level: user.level || 1,
+      coins: user.coins || 0,
+      arenaPoints: user.arenaPoints ?? 1200,
+      arenaRank: user.arenaRank || "Bronze",
+      wins: user.wins || 0,
+      losses: user.losses || 0,
+      winRate: user.winRate || 0,
       rank: user.rank || "Bronze",
       arenaApprovalStatus: user.arenaApprovalStatus || "approved",
       arenaApprovalReason: user.arenaApprovalReason || "",

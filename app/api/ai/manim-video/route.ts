@@ -4,6 +4,7 @@ import fs from "fs/promises";
 import { existsSync, createReadStream } from "fs";
 import path from "path";
 import crypto from "crypto";
+import { verifyAdminRequest } from "@/lib/security";
 
 export const dynamic = "force-dynamic";
 
@@ -196,6 +197,18 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const adminCheck = verifyAdminRequest(req);
+  if (!adminCheck.authorized) {
+    return NextResponse.json(
+      {
+        success: false,
+        locked: true,
+        error: "PDF to Manim Video is currently locked (Admin only). Student access is pending availability.",
+      },
+      { status: 403 }
+    );
+  }
+
   let tempPdfPath = "";
   let tempJobPath = "";
 

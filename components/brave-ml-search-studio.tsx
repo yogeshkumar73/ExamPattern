@@ -114,6 +114,7 @@ export function BraveMlSearchStudio() {
     try {
       const res = await fetch("/api/ai/brave-search", {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
           ...(personalBraveKey.trim() ? { "x-brave-api-key": personalBraveKey.trim() } : {}),

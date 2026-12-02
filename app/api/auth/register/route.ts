@@ -145,11 +145,11 @@ export async function POST(req: Request) {
           });
 
           if (referringUser) {
-            // Credit referring user 200 coins
-            referringUser.coins = (referringUser.coins || 0) + 200;
-            referringUser.referralCount = (referringUser.referralCount || 0) + 1;
-            referringUser.referralEarnings = (referringUser.referralEarnings || 0) + 200;
-            await referringUser.save();
+            // Credit referring user 200 coins atomically without overwriting other fields
+            await User.updateOne(
+              { _id: referringUser._id },
+              { $inc: { coins: 200, referralCount: 1, referralEarnings: 200 } }
+            );
 
             // Notify referring user of +200 coin reward
             try {
@@ -220,14 +220,26 @@ export async function POST(req: Request) {
             initialCoins > 0
               ? `Registration successful! Welcome bonus of 100 coins unlocked via Team Invite code! Your referrer also earned 200 coins.`
               : "Registration successful! Your account and battle arena services are approved and active.",
-          userId: user._id,
+          userId: String(user._id),
           user: {
-            id: user._id,
+            id: String(user._id),
+            _id: String(user._id),
+            userId: String(user._id),
             name: user.name,
             email: user.email,
+            phone: user.phone ?? "",
             role: user.role,
             status: user.status,
             coins: user.coins ?? initialCoins,
+            xp: user.xp ?? 0,
+            level: user.level ?? 1,
+            points: user.points ?? 0,
+            rank: "Bronze",
+            arenaPoints: user.arenaPoints ?? 1200,
+            arenaRank: user.arenaRank ?? "Bronze",
+            wins: 0,
+            losses: 0,
+            winRate: 0,
             referralCode: user.referralCode || generatedReferralCode,
             isLabApproved: user.isLabApproved,
             arenaApprovalStatus: user.arenaApprovalStatus,

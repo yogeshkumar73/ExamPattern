@@ -182,7 +182,7 @@ class FailureLoggerService {
         },
         { $sort: { users: -1 } },
         { $limit: 12 },
-      ])
+      ]).option({ maxTimeMS: 5000 })
 
       const totalUsers = grouped.reduce((sum: number, g: any) => sum + (g.users || 0), 0) || 1
       const toFlag = (code: string) => {

@@ -61,6 +61,8 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
   const [duelChallenges, setDuelChallenges] = useState<DuelChallengeItem[]>([])
   const [searchQuery, setSearchQuery] = useState("")
   const [searchResults, setSearchResults] = useState<FriendUserSummary[]>([])
+  const [searchLoading, setSearchLoading] = useState(false)
+  const [hasSearched, setHasSearched] = useState(false)
   const [loading, setLoading] = useState(true)
   const [actionLoading, setActionLoading] = useState<string | null>(null)
   const [challengingFriendId, setChallengingFriendId] = useState<string | null>(null)
@@ -69,6 +71,7 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
   const [duelMode, setDuelMode] = useState<string>("color")
   const [duelDifficulty, setDuelDifficulty] = useState<string>("intermediate")
   const [duelSubmitting, setDuelSubmitting] = useState(false)
+  const [acceptingDuelId, setAcceptingDuelId] = useState<string | null>(null)
 
   // 1v1 Duel Waiting Lobby & 1-Minute Expiry state
   const [waitingDuel, setWaitingDuel] = useState<{
@@ -101,6 +104,10 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
   const prevChatLengthRef = useRef<number>(0)
   const friendsHashRef = useRef<string>("")
   const inFlightFriendsRef = useRef<boolean>(false)
+  const onStartDuelRef = useRef(onStartDuel)
+  onStartDuelRef.current = onStartDuel
+  const inFlightDuelPollRef = useRef<boolean>(false)
+  const expiredDuelSentRef = useRef<string | null>(null)
 
   const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
     messagesEndRef.current?.scrollIntoView({ behavior })
@@ -324,20 +331,17 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
   useEffect(() => {
     if (!waitingDuel || waitingDuel.status !== "waiting") return
 
+    const activeDuelId = waitingDuel.duelId
+    const activeFriend = waitingDuel.friend
+    const activeMode = waitingDuel.mode
+    const activeDifficulty = waitingDuel.difficulty
+    const uid = currentUserRef.current?.id || currentUserRef.current?._id
+    let cancelled = false
+
     const timer = setInterval(() => {
       setWaitingDuel((prev) => {
         if (!prev || prev.status !== "waiting") return prev
         if (prev.secondsRemaining <= 1) {
-          // Expire the duel
-          fetch("/api/arena/duel", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action: "expire",
-              duelId: prev.duelId,
-              userId: currentUser?.id,
-            }),
-          }).catch(() => {})
           return { ...prev, secondsRemaining: 0, status: "expired" }
         }
         return { ...prev, secondsRemaining: prev.secondsRemaining - 1 }
@@ -345,21 +349,24 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
     }, 1000)
 
     const pollInterval = setInterval(async () => {
-      if (!waitingDuel.duelId || !currentUser?.id) return
+      if (cancelled || !activeDuelId || !uid || inFlightDuelPollRef.current) return
+      inFlightDuelPollRef.current = true
       try {
-        const res = await fetch(`/api/arena/duel?duelId=${encodeURIComponent(waitingDuel.duelId)}&userId=${encodeURIComponent(currentUser.id)}`)
+        const res = await fetch(`/api/arena/duel?duelId=${encodeURIComponent(activeDuelId)}&userId=${encodeURIComponent(uid)}`)
         const data = await res.json()
+        if (cancelled) return
         if (data.status === "playing" || (data.opponent && (data.opponent.status === "ready" || data.opponent.status === "playing"))) {
           setWaitingDuel((prev) => (prev ? { ...prev, status: "accepted" } : null))
           clearInterval(pollInterval)
           clearInterval(timer)
           setTimeout(() => {
-            if (onStartDuel) {
-              onStartDuel({
-                ...waitingDuel.friend,
-                mode: waitingDuel.mode,
-                difficulty: waitingDuel.difficulty,
-                duelId: waitingDuel.duelId,
+            if (onStartDuelRef.current) {
+              onStartDuelRef.current({
+                ...activeFriend,
+                id: (activeFriend as any).id || activeFriend._id,
+                mode: activeMode,
+                difficulty: activeDifficulty,
+                duelId: activeDuelId,
               })
             }
             setWaitingDuel(null)
@@ -369,28 +376,59 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
           clearInterval(pollInterval)
           clearInterval(timer)
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        inFlightDuelPollRef.current = false
+      }
     }, 1500)
 
     return () => {
+      cancelled = true
+      inFlightDuelPollRef.current = false
       clearInterval(timer)
       clearInterval(pollInterval)
     }
-  }, [waitingDuel?.duelId, waitingDuel?.status, currentUser?.id, onStartDuel])
+  }, [waitingDuel?.duelId, waitingDuel?.status])
+
+  // Notify backend once when waiting duel transitions to expired
+  useEffect(() => {
+    const uid = currentUserRef.current?.id || currentUserRef.current?._id
+    if (!waitingDuel || waitingDuel.status !== "expired" || !uid) return
+    if (expiredDuelSentRef.current === waitingDuel.duelId) return
+    expiredDuelSentRef.current = waitingDuel.duelId
+
+    fetch("/api/arena/duel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "expire",
+        duelId: waitingDuel.duelId,
+        userId: uid,
+      }),
+    }).catch(() => {})
+  }, [waitingDuel?.duelId, waitingDuel?.status])
 
   const fetchFriendsAndRequests = useCallback(async (force = false) => {
-    const uid = currentUserRef.current?.id
-    if (!uid || inFlightFriendsRef.current) return
+    const uid = currentUserRef.current?.id || currentUserRef.current?._id || currentUserRef.current?.email
+    const email = currentUserRef.current?.email
+    if (!uid && !email) {
+      setLoading(false)
+      return
+    }
+    if (inFlightFriendsRef.current) return
     inFlightFriendsRef.current = true
     try {
-      const hashParam = !force && friendsHashRef.current ? `&hash=${encodeURIComponent(friendsHashRef.current)}` : ""
-      const res = await fetch(`/api/arena/friends?userId=${encodeURIComponent(uid)}${hashParam}`)
+      const params = new URLSearchParams()
+      if (uid) params.set("userId", String(uid))
+      if (email) params.set("email", String(email))
+      if (!force && friendsHashRef.current) params.set("hash", friendsHashRef.current)
+      const res = await fetch(`/api/arena/friends?${params.toString()}`)
       const data = await res.json()
       if (data.unchanged) return
       if (data.hash) friendsHashRef.current = data.hash
-      if (data.friends) setFriends(data.friends)
-      if (data.requests) setRequests(data.requests)
-      if (data.duelChallenges) setDuelChallenges(data.duelChallenges)
+      if (Array.isArray(data.friends)) setFriends(data.friends)
+      if (Array.isArray(data.requests)) setRequests(data.requests)
+      if (Array.isArray(data.duelChallenges)) setDuelChallenges(data.duelChallenges)
     } catch (_) {
     } finally {
       inFlightFriendsRef.current = false
@@ -399,7 +437,11 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
   }, [])
 
   useEffect(() => {
-    if (!currentUser?.id) return
+    const uid = currentUser?.id || currentUser?._id || currentUser?.email
+    if (!uid) {
+      setLoading(false)
+      return
+    }
     fetchFriendsAndRequests(true)
 
     const timer = setInterval(() => {
@@ -422,25 +464,40 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
       window.removeEventListener("visibilitychange", handleRefresh)
       window.removeEventListener("friends-updated", handleRefresh)
     }
-  }, [currentUser?.id, fetchFriendsAndRequests])
+  }, [currentUser?.id, currentUser?._id, currentUser?.email, fetchFriendsAndRequests])
 
   const handleSearch = async () => {
-    if (!searchQuery.trim()) return
+    const q = searchQuery.trim()
+    if (!q) {
+      setSearchResults([])
+      setHasSearched(false)
+      return
+    }
+    setSearchLoading(true)
+    setHasSearched(true)
     try {
-      const res = await fetch("/api/users")
+      const uid = currentUser?.id || currentUser?._id || ""
+      const res = await fetch(
+        `/api/arena/friends?action=search&q=${encodeURIComponent(q)}&userId=${encodeURIComponent(uid)}`
+      )
       const data = await res.json()
-      if (data.users) {
-        // filter out current user and existing friends/requests
+      if (Array.isArray(data.users)) {
         const filtered = data.users.filter((u: any) => {
-          const isMe = u._id === currentUser?.id
-          const isFriend = friends.some(f => f._id === u._id)
-          const isReq = requests.some(r => r._id === u._id)
-          const nameMatches = u.name.toLowerCase().includes(searchQuery.toLowerCase())
-          return !isMe && !isFriend && !isReq && nameMatches
+          const uId = String(u._id)
+          const isMe = Boolean(uid) && uId === String(uid)
+          const isFriend = friends.some(f => String(f._id) === uId)
+          const isReq = requests.some(r => String(r._id) === uId)
+          return !isMe && !isFriend && !isReq
         })
         setSearchResults(filtered)
+      } else {
+        setSearchResults([])
       }
-    } catch (_) {}
+    } catch (_) {
+      setSearchResults([])
+    } finally {
+      setSearchLoading(false)
+    }
   }
 
   const handleFriendAction = async (action: Extract<FriendActionType, 'request' | 'accept' | 'decline' | 'remove'>, friendId: string) => {
@@ -481,6 +538,8 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
     setDuelSubmitting(true)
     const friend = targetFriendForDuel
     const activeDuelId = `duel-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`
+    const rawAvatar = currentUser.photoUrl || currentUser.avatar || ""
+    const safeAvatar = typeof rawAvatar === "string" && rawAvatar.length <= 32000 ? rawAvatar : ""
 
     try {
       // 1. Initialize room in fast duel sync engine
@@ -492,7 +551,7 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
           duelId: activeDuelId,
           userId: currentUser.id,
           name: currentUser.name || "Student",
-          avatar: currentUser.photoUrl || currentUser.avatar || "",
+          avatar: safeAvatar,
           mode: duelMode,
           difficulty: duelDifficulty,
         }),
@@ -553,22 +612,29 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
   }
 
   const handleAcceptDuel = async (challenge: any) => {
+    if (!currentUser?.id || acceptingDuelId) return
+    const duelId = challenge.duelId || `duel-${Date.now()}`
+    const rawAvatar = currentUser.photoUrl || currentUser.avatar || ""
+    const safeAvatar = typeof rawAvatar === "string" && rawAvatar.length <= 32000 ? rawAvatar : ""
+    setAcceptingDuelId(challenge._id)
+
     try {
       // Register in synchronized duel engine so challenger's lobby immediately wakes up
-      await fetch("/api/arena/duel", {
+      const joinRes = await fetch("/api/arena/duel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "join",
-          duelId: challenge.duelId,
+          duelId,
           userId: currentUser.id,
           name: currentUser.name || "Student",
-          avatar: currentUser.photoUrl || currentUser.avatar || "",
+          avatar: safeAvatar,
           mode: challenge.mode || "math",
           difficulty: challenge.difficulty || "intermediate",
           status: "playing",
         }),
       })
+      const joinData = await joinRes.json().catch(() => ({}))
 
       await fetch("/api/arena/friends", {
         method: "POST",
@@ -581,18 +647,27 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
         }),
       })
       setDuelChallenges(prev => prev.filter(c => c._id !== challenge._id))
+
+      if (joinRes.status === 410 || joinData?.expired) {
+        alert(joinData?.error || "This duel challenge has expired.")
+        return
+      }
+
       if (onStartDuel) {
         onStartDuel({
           _id: challenge.senderId,
+          id: challenge.senderId,
           name: challenge.senderName || challenge.challengerName || "Challenger",
           photoUrl: challenge.senderPhotoUrl || challenge.challengerPhotoUrl,
           mode: challenge.mode || "math",
           difficulty: challenge.difficulty || "intermediate",
-          duelId: challenge.duelId || `duel-${Date.now()}`,
+          duelId,
         })
       }
     } catch (err) {
       console.error("Error accepting duel:", err)
+    } finally {
+      setAcceptingDuelId(null)
     }
   }
 
@@ -677,7 +752,7 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
                   </div>
                 </div>
 
-                <div className="flex gap-1.5">
+                <div className="flex gap-1.5 flex-shrink-0">
                   <Button
                     size="sm"
                     className="h-8 bg-emerald-600 hover:bg-emerald-700 text-white min-w-[72px]"
@@ -741,13 +816,19 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
                     </div>
                   </div>
 
-                  <div className="flex gap-1.5">
+                  <div className="flex gap-1.5 flex-shrink-0">
                     <Button
                       size="sm"
                       className="h-8 bg-rose-600 hover:bg-rose-700 text-white font-bold px-3"
+                      disabled={acceptingDuelId === chal._id}
                       onClick={() => handleAcceptDuel(chal)}
                     >
-                      <Swords className="w-3.5 h-3.5 mr-1" /> Fight!
+                      {acceptingDuelId === chal._id ? (
+                        <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
+                      ) : (
+                        <Swords className="w-3.5 h-3.5 mr-1" />
+                      )}
+                      Fight!
                     </Button>
                     <Button
                       size="sm"
@@ -785,7 +866,7 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
                     </div>
                   </div>
 
-                  <div className="flex gap-1.5">
+                  <div className="flex gap-1.5 flex-shrink-0">
                     <Button
                       size="sm"
                       className="h-8 bg-green-600 hover:bg-green-700 text-white"
@@ -830,41 +911,49 @@ export function FriendsPanel({ currentUser, onStartDuel }: FriendsPanelProps) {
             onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
             className="flex-1 bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
           />
-          <Button className="bg-indigo-600" onClick={handleSearch}>
-            <Search className="w-4 h-4" />
+          <Button className="bg-indigo-600" disabled={searchLoading} onClick={handleSearch}>
+            {searchLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
           </Button>
         </div>
 
         <div className="space-y-2 max-h-[350px] overflow-y-auto pr-1">
-          {searchResults.map(u => (
-            <div key={u._id} className="p-3 bg-white/5 rounded-xl border border-white/5 flex items-center justify-between">
-              <div 
-                className="flex items-center gap-3 cursor-pointer group flex-1 mr-2"
-                onClick={() => setVisitingProfileUser(u)}
-                title={`Click to view ${u.name}'s profile`}
-              >
-                <img
-                  src={u.photoUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(u.name)}&background=6366f1&color=fff`}
-                  alt={u.name}
-                  className="w-9 h-9 rounded-xl object-cover transition-transform group-hover:scale-105"
-                />
-                <div>
-                  <div className="text-white font-bold text-xs group-hover:text-indigo-300 transition-colors">{u.name}</div>
-                  <div className="text-[10px] text-white/40">{u.arenaRank || 'Bronze'} • Lv.{u.level || 1}</div>
-                </div>
-              </div>
-              <Button
-                size="sm"
-                className="h-7 bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold"
-                disabled={actionLoading === u._id}
-                onClick={() => handleFriendAction('request', u._id)}
-              >
-                {actionLoading === u._id ? <Loader2 className="w-3 animate-spin" /> : 'Add'}
-              </Button>
+          {searchLoading ? (
+            <div className="flex items-center justify-center py-6">
+              <Loader2 className="w-5 h-5 text-indigo-400 animate-spin" />
             </div>
-          ))}
-          {searchQuery && searchResults.length === 0 && (
-            <div className="text-center py-6 text-xs text-white/30 font-medium">No new students found.</div>
+          ) : (
+            <>
+              {searchResults.map(u => (
+                <div key={u._id} className="p-3 bg-white/5 rounded-xl border border-white/5 flex items-center justify-between">
+                  <div 
+                    className="flex items-center gap-3 cursor-pointer group flex-1 mr-2"
+                    onClick={() => setVisitingProfileUser(u)}
+                    title={`Click to view ${u.name}'s profile`}
+                  >
+                    <img
+                      src={u.photoUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(u.name)}&background=6366f1&color=fff`}
+                      alt={u.name}
+                      className="w-9 h-9 rounded-xl object-cover transition-transform group-hover:scale-105"
+                    />
+                    <div>
+                      <div className="text-white font-bold text-xs group-hover:text-indigo-300 transition-colors">{u.name}</div>
+                      <div className="text-[10px] text-white/40">{u.arenaRank || 'Bronze'} • Lv.{u.level || 1}</div>
+                    </div>
+                  </div>
+                  <Button
+                    size="sm"
+                    className="h-7 bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold"
+                    disabled={actionLoading === u._id}
+                    onClick={() => handleFriendAction('request', u._id)}
+                  >
+                    {actionLoading === u._id ? <Loader2 className="w-3 animate-spin" /> : 'Add'}
+                  </Button>
+                </div>
+              ))}
+              {hasSearched && searchQuery.trim() && searchResults.length === 0 && (
+                <div className="text-center py-6 text-xs text-white/30 font-medium">No new students found.</div>
+              )}
+            </>
           )}
         </div>
       </div>

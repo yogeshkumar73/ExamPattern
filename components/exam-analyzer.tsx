@@ -44,6 +44,7 @@ import { SmartLab } from "@/components/smart-lab"
 import { GuiderAgent } from "@/components/guider-agent"
 import { ManimVideoStudio } from "@/components/manim-video-studio"
 import { BraveMlSearchStudio } from "@/components/brave-ml-search-studio"
+import { LockedServiceGate } from "@/components/locked-service-gate"
 import { BattleArena } from "@/components/battle-arena/battle-arena"
 import { StudentArenaRequest } from "@/components/student-arena-request"
 import { Spinner } from "@/components/ui/spinner"
@@ -106,6 +107,17 @@ export type AnalysisResult = {
   }
   report?: any
   engine?: string
+  protocol?: string
+  tokenOptimization?: {
+    rawChars: number
+    compressedChars: number
+    estimatedRawTokens: number
+    estimatedCompressedTokens: number
+    tokensSaved: number
+    savingsPct: number
+    compressor: string
+    transformerModel: string
+  }
 }
 
 function escapeXml(unsafe: string): string {
@@ -129,7 +141,13 @@ export default function ExamAnalyzer() {
   const [isProcessing, setIsProcessing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [analysisProgress, setAnalysisProgress] = useState<{ step: string; percent: number } | null>(null)
-  const [protocolTelemetry, setProtocolTelemetry] = useState<{ protocol: string; executionTimeMs: number; engine: string } | null>(null)
+  const [protocolTelemetry, setProtocolTelemetry] = useState<{
+    protocol: string
+    executionTimeMs: number
+    engine: string
+    savingsPct?: number
+    transformerModel?: string
+  } | null>(null)
 
   // Input Controls
   const [targetYear, setTargetYear] = useState<number>(2026)
@@ -148,18 +166,47 @@ export default function ExamAnalyzer() {
   // Step 3 Subtab
   const [resultsTab, setResultsTab] = useState<"topics" | "predictions" | "report">("topics")
 
-  // Session Persistence with multi-user isolation
-  const userKey = sessionUser?.id || "guest"
+  // Session Persistence with strict multi-user isolation & auto-cleanup after read/refresh
+  const userKey = sessionUser?.id || sessionUser?.email || "guest"
+
+  const purgeUserExamStorage = (targetKey: string) => {
+    try {
+      localStorage.removeItem(`aura_syllabus_${targetKey}`)
+      localStorage.removeItem(`aura_papers_${targetKey}`)
+      localStorage.removeItem(`aura_old_paper_${targetKey}`)
+      localStorage.removeItem(`aura_result_${targetKey}`)
+      localStorage.removeItem(`aura_result_viewed_${targetKey}`)
+      // Clean legacy shared keys so users never see another account's cached data
+      localStorage.removeItem("aura_syllabus")
+      localStorage.removeItem("aura_old_paper")
+      localStorage.removeItem("aura_result")
+    } catch (e) {
+      console.warn("Storage cleanup warning:", e)
+    }
+  }
 
   useEffect(() => {
     try {
-      const savedSyllabus = localStorage.getItem(`aura_syllabus_${userKey}`) || localStorage.getItem("aura_syllabus")
+      const wasReadBeforeRefresh = localStorage.getItem(`aura_result_viewed_${userKey}`) === "1"
+      if (wasReadBeforeRefresh) {
+        // Auto-remove previously read analysis, syllabus, and old papers on page refresh
+        purgeUserExamStorage(userKey)
+        setSyllabusText("")
+        setPapers([])
+        setManualPaperText("")
+        setAnalysisResult(null)
+        setProtocolTelemetry(null)
+        if (currentStep === "predict" || currentStep === "analyze") {
+          setStep("upload")
+        }
+        return
+      }
+
+      const savedSyllabus = localStorage.getItem(`aura_syllabus_${userKey}`)
       const savedPapers = localStorage.getItem(`aura_papers_${userKey}`)
-      const savedOldPaper = localStorage.getItem(`aura_old_paper_${userKey}`) || localStorage.getItem("aura_old_paper")
-      const savedResult = localStorage.getItem(`aura_result_${userKey}`) || localStorage.getItem("aura_result")
-      
-      if (savedSyllabus) setSyllabusText(savedSyllabus)
-      else setSyllabusText("")
+      const savedOldPaper = localStorage.getItem(`aura_old_paper_${userKey}`)
+
+      setSyllabusText(savedSyllabus || "")
 
       if (savedPapers) {
         setPapers(JSON.parse(savedPapers))
@@ -171,53 +218,71 @@ export default function ExamAnalyzer() {
           text: savedOldPaper,
           charCount: savedOldPaper.length
         }])
+      } else {
+        setPapers([])
       }
 
-      if (savedResult) setAnalysisResult(JSON.parse(savedResult))
-      else setAnalysisResult(null)
+      setManualPaperText("")
+      setAnalysisResult(null)
     } catch (e) {
-      console.error("Failed to load session:", e)
+      console.error("Failed to load user session:", e)
     }
   }, [userKey])
 
+  // Mark results as read once displayed in Step 3 so a page refresh automatically clears and starts fresh
+  useEffect(() => {
+    if (analysisResult && currentStep === "predict") {
+      try {
+        localStorage.setItem(`aura_result_viewed_${userKey}`, "1")
+      } catch {}
+    }
+  }, [analysisResult, currentStep, userKey])
+
+  // Ensure browser reload/tab close immediately removes read session data for this user
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      if (analysisResult) {
+        purgeUserExamStorage(userKey)
+      }
+    }
+    window.addEventListener("beforeunload", handleBeforeUnload)
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload)
+  }, [analysisResult, userKey])
+
   // Auto-cleanup hook: when user moves to another service after analyzing and generating upcoming questions,
-  // automatically remove old loaded syllabus and old paper data from storage and memory so fresh documents can be loaded
+  // automatically remove old loaded syllabus, papers, and results from storage and memory
   useEffect(() => {
     const isOtherService = !["upload", "analyze", "predict", "home"].includes(currentStep)
     if (isOtherService && analysisResult) {
-      try {
-        localStorage.removeItem(`aura_syllabus_${userKey}`)
-        localStorage.removeItem(`aura_papers_${userKey}`)
-        localStorage.removeItem(`aura_old_paper_${userKey}`)
-        localStorage.removeItem("aura_syllabus")
-        localStorage.removeItem("aura_old_paper")
-      } catch (err) {
-        console.warn("Storage auto-cleanup notice:", err)
-      }
+      purgeUserExamStorage(userKey)
       setSyllabusText("")
       setPapers([])
       setManualPaperText("")
+      setAnalysisResult(null)
+      setProtocolTelemetry(null)
     }
   }, [currentStep, analysisResult, userKey])
 
   useEffect(() => {
-    if (syllabusText) {
-      localStorage.setItem(`aura_syllabus_${userKey}`, syllabusText)
-    } else {
-      localStorage.removeItem(`aura_syllabus_${userKey}`)
-      localStorage.removeItem("aura_syllabus")
-    }
-    if (papers.length > 0) {
-      localStorage.setItem(`aura_papers_${userKey}`, JSON.stringify(papers))
-      localStorage.setItem(`aura_old_paper_${userKey}`, papers[0]?.text || "")
-    } else {
-      localStorage.removeItem(`aura_papers_${userKey}`)
-      localStorage.removeItem(`aura_old_paper_${userKey}`)
-      localStorage.removeItem("aura_old_paper")
-    }
-    if (analysisResult) {
-      localStorage.setItem(`aura_result_${userKey}`, JSON.stringify(analysisResult))
-    }
+    try {
+      if (syllabusText) {
+        localStorage.setItem(`aura_syllabus_${userKey}`, syllabusText)
+      } else {
+        localStorage.removeItem(`aura_syllabus_${userKey}`)
+      }
+      if (papers.length > 0) {
+        localStorage.setItem(`aura_papers_${userKey}`, JSON.stringify(papers))
+        localStorage.setItem(`aura_old_paper_${userKey}`, papers[0]?.text || "")
+      } else {
+        localStorage.removeItem(`aura_papers_${userKey}`)
+        localStorage.removeItem(`aura_old_paper_${userKey}`)
+      }
+      if (analysisResult) {
+        localStorage.setItem(`aura_result_${userKey}`, JSON.stringify(analysisResult))
+      } else {
+        localStorage.removeItem(`aura_result_${userKey}`)
+      }
+    } catch {}
   }, [syllabusText, papers, analysisResult, userKey])
 
   const handleClearSyllabus = () => {
@@ -239,19 +304,12 @@ export default function ExamAnalyzer() {
   }
 
   const handleLoadOtherPaperAndSyllabus = () => {
-    try {
-      localStorage.removeItem(`aura_syllabus_${userKey}`)
-      localStorage.removeItem(`aura_papers_${userKey}`)
-      localStorage.removeItem(`aura_old_paper_${userKey}`)
-      localStorage.removeItem(`aura_result_${userKey}`)
-      localStorage.removeItem("aura_syllabus")
-      localStorage.removeItem("aura_old_paper")
-      localStorage.removeItem("aura_result")
-    } catch (e) {}
+    purgeUserExamStorage(userKey)
     setSyllabusText("")
     setPapers([])
     setManualPaperText("")
     setAnalysisResult(null)
+    setProtocolTelemetry(null)
     setStep("upload")
   }
 
@@ -283,8 +341,22 @@ export default function ExamAnalyzer() {
   if (currentStep === "developer") return <DeveloperSection />
   if (currentStep === "lab") return <SmartLab />
   if (currentStep === "guider") return <GuiderAgent />
-  if (currentStep === "manim") return <ManimVideoStudio />
-  if (currentStep === "brave-search") return <BraveMlSearchStudio />
+  if (currentStep === "manim") {
+    const isServiceAdmin = isAdmin || sessionUser?.role === "admin"
+    return isServiceAdmin ? (
+      <ManimVideoStudio />
+    ) : (
+      <LockedServiceGate serviceName="PDF to Manim Video" serviceCode="manim" accent="cyan" />
+    )
+  }
+  if (currentStep === "brave-search") {
+    const isServiceAdmin = isAdmin || sessionUser?.role === "admin"
+    return isServiceAdmin ? (
+      <BraveMlSearchStudio />
+    ) : (
+      <LockedServiceGate serviceName="Brave ML Pattern Search" serviceCode="brave-search" accent="orange" />
+    )
+  }
   if (currentStep === "feedback") return <FeedbackSection />
   if (currentStep === "community-join") return <WhatsAppCommunity />
   if (currentStep === "arena") {
@@ -551,14 +623,18 @@ export default function ExamAnalyzer() {
       <aura:HistoricalPapers>
         ${papers.map(p => `<aura:Paper year="${p.academicYear}" name="${escapeXml(p.name)}">${escapeXml(p.text)}</aura:Paper>`).join("")}
       </aura:HistoricalPapers>
+      <aura:TargetYear>${targetYear}</aura:TargetYear>
       <aura:QuestionCount>${questionCount}</aura:QuestionCount>
-      <aura:Difficulty>${difficulty}</aura:Difficulty>
-      <aura:PaperFormat>${paperFormat}</aura:PaperFormat>
+      <aura:Difficulty>${escapeXml(difficulty)}</aura:Difficulty>
+      <aura:PaperFormat>${escapeXml(paperFormat)}</aura:PaperFormat>
+      <aura:OutputTypes>${escapeXml((outputTypes.length > 0 ? outputTypes : ["mcq", "written"]).join(","))}</aura:OutputTypes>
+      <aura:Requirements>${escapeXml(requirements)}</aura:Requirements>
+      <aura:HybridMode>${hybridMode ? "true" : "false"}</aura:HybridMode>
     </aura:AnalyzePaperRequest>
   </soapenv:Body>
 </soapenv:Envelope>`
 
-      setAnalysisProgress({ step: "Connecting HTTP/2 full-duplex webhook & streaming pattern vectors...", percent: 55 })
+      setAnalysisProgress({ step: "Compressing syllabus via TF-IDF & connecting SOAP HTTP/2 transformer...", percent: 55 })
 
       const soapResponse = await fetch("/api/soap/exam-analyzer", {
         method: "POST",
@@ -617,7 +693,9 @@ export default function ExamAnalyzer() {
       setProtocolTelemetry({
         protocol: data.protocol || "SOAP 1.2 / HTTP/2 Webhooks",
         executionTimeMs: data.executionTimeMs || 38,
-        engine: data.engine || "soap-http2-faststream"
+        engine: data.engine || "soap-tfidf-transformer",
+        savingsPct: data.tokenOptimization?.savingsPct,
+        transformerModel: data.tokenOptimization?.transformerModel
       })
       setStep("predict")
     } catch (err: any) {
@@ -1241,7 +1319,11 @@ export default function ExamAnalyzer() {
                       <h3 className="text-xl sm:text-2xl font-black tracking-tight mb-1 flex items-center gap-2">
                         Pattern Blueprint Ready
                         <Badge className="bg-emerald-600 text-white text-xs font-black">
-                          {analysisResult.engine === "fastapi-pandas-numpy" ? "Pandas + NumPy Active" : "AI Synthesized"}
+                          {analysisResult.engine === "fastapi-pandas-numpy"
+                            ? "Pandas + NumPy Active"
+                            : analysisResult.engine === "soap-tfidf-transformer"
+                              ? "SOAP + Transformer Active"
+                              : "TF-IDF Statistical Active"}
                         </Badge>
                       </h3>
                       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs sm:text-sm font-semibold text-muted-foreground">
@@ -1277,11 +1359,12 @@ export default function ExamAnalyzer() {
               <div className="p-3.5 bg-muted/40 border border-muted-foreground/20 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-muted-foreground">
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-                  <span>Upcoming predicted questions generated! Navigating to any other service (Arena, Lab, Repository, etc.) or clicking <strong>"Load Other Paper & Syllabus"</strong> automatically clears old syllabus and paper data so you can load new documents cleanly.</span>
+                  <span>Multi-user isolated predictions ready! Refreshing the page, navigating to another service (Arena, Lab, Repository, etc.), or clicking <strong>&quot;Load Other Paper &amp; Syllabus&quot;</strong> automatically clears old syllabus, papers, and results after reading so you start fresh.</span>
                 </div>
                 {protocolTelemetry && (
                   <Badge variant="outline" className="text-[10px] text-emerald-400 border-emerald-500/30 font-mono whitespace-nowrap">
                     {protocolTelemetry.protocol} • {protocolTelemetry.executionTimeMs}ms
+                    {(analysisResult.tokenOptimization?.savingsPct ?? protocolTelemetry.savingsPct) ? ` • ${analysisResult.tokenOptimization?.savingsPct ?? protocolTelemetry.savingsPct}% Tokens Saved` : ""}
                   </Badge>
                 )}
               </div>

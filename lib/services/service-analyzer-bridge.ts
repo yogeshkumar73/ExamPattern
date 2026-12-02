@@ -59,8 +59,13 @@ export async function runNumPyPandasAnalysis(
 
       const timer = setTimeout(() => {
         pyProcess.kill()
-        reject(new Error('Python analysis timeout after 3000ms'))
-      }, 3000)
+        reject(new Error('Python analysis timeout after 8000ms'))
+      }, 8000)
+
+      pyProcess.on('error', (err) => {
+        clearTimeout(timer)
+        reject(err)
+      })
 
       pyProcess.stdout.on('data', (chunk) => {
         stdoutData += chunk.toString()

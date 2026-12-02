@@ -276,12 +276,17 @@ export function StudentProfile({ initialTab }: { initialTab?: ProfileTab } = {})
     }
   }
 
-  // ── Fetch fresh profile from DB ───────────────────────────────────────────────
+  // ── Fetch fresh profile from DB (prefer Primary Key userId, fallback to email) ─
   const fetchProfileFromDB = useCallback(async (email: string, localData: Partial<FullProfile>, forceIpRefresh = false) => {
     try {
       const browserIp = await getBrowserPublicIp(forceIpRefresh).catch(() => null)
       const browserIpParam = browserIp ? `&browserIp=${encodeURIComponent(browserIp)}` : ""
-      const res = await fetch(`/api/profile?email=${encodeURIComponent(email)}${browserIpParam}`, {
+      const candidateId = String(localData.id || (localData as any)._id || (localData as any).userId || "")
+      const hasPrimaryId = /^[0-9a-fA-F]{24}$/.test(candidateId)
+      const queryStr = hasPrimaryId
+        ? `userId=${encodeURIComponent(candidateId)}${email ? `&email=${encodeURIComponent(email)}` : ""}${browserIpParam}`
+        : `email=${encodeURIComponent(email)}${browserIpParam}`
+      const res = await fetch(`/api/profile?${queryStr}`, {
         headers: browserIp ? { "x-browser-ip": browserIp } : undefined,
       })
       if (!res.ok) return localData

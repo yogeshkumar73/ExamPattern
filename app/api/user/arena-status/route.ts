@@ -8,19 +8,85 @@ import User from '@/models/User';
  * POST /api/user/arena-status - Request arena access
  */
 
-// Helper to find user by ID (supports both ObjectId and custom string IDs)
-async function findUserById(userId: string) {
-  if (mongoose.isValidObjectId(userId)) {
-    return User.findById(userId);
-  }
+const SAFE_AVATAR_MAX_CHARS = 32_000;
 
-  return User.findOne({
+function buildUserMatch(userId: string) {
+  if (mongoose.isValidObjectId(userId)) {
+    return { _id: new mongoose.Types.ObjectId(userId) };
+  }
+  return {
     $or: [
       { customId: userId },
+      { email: userId.trim().toLowerCase() },
       { email: userId },
       { username: userId },
     ],
-  });
+  };
+}
+
+// Helper to find user lean summary (avoids transferring multi-MB photoUrl/battleHistory)
+async function findUserById(userId: string) {
+  const match = buildUserMatch(userId);
+  const users = await User.aggregate([
+    { $match: match },
+    { $limit: 1 },
+    {
+      $project: {
+        name: 1,
+        email: 1,
+        phone: 1,
+        photoUrl: {
+          $cond: {
+            if: {
+              $and: [
+                { $eq: [{ $type: "$photoUrl" }, "string"] },
+                { $lte: [{ $strLenCP: "$photoUrl" }, SAFE_AVATAR_MAX_CHARS] },
+              ],
+            },
+            then: "$photoUrl",
+            else: "",
+          },
+        },
+        bio: 1,
+        branch: 1,
+        stream: 1,
+        course: 1,
+        department: 1,
+        grade: 1,
+        role: 1,
+        status: 1,
+        profileComplete: 1,
+        isLabApproved: 1,
+        xp: 1,
+        level: 1,
+        points: 1,
+        coins: 1,
+        arenaPoints: 1,
+        arenaRank: 1,
+        wins: 1,
+        losses: 1,
+        draws: 1,
+        totalBattles: 1,
+        winRate: 1,
+        accuracy: 1,
+        currentStreak: 1,
+        bestStreak: 1,
+        totalCorrect: 1,
+        totalAttempted: 1,
+        badges: 1,
+        gameStats: 1,
+        battleHistory: { $slice: [{ $ifNull: ["$battleHistory", []] }, -10] },
+        arenaApprovalStatus: 1,
+        arenaApprovalReason: 1,
+        arenaApprovedAt: 1,
+        arenaRejectedAt: 1,
+        arenaAccessRequestedAt: 1,
+        arenaAccess: 1,
+      },
+    },
+  ]).option({ maxTimeMS: 8000 });
+
+  return users[0] || null;
 }
 
 export async function GET(request: NextRequest) {
@@ -233,16 +299,9 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // Auto-approve user upon request
+    // Auto-approve user upon request (atomic field-only update)
     const now = new Date();
-    user.arenaApprovalStatus = "approved";
-    user.isLabApproved = true;
-    user.arenaApprovalReason = "Auto-approved";
-    user.arenaApprovedAt = now;
-    user.arenaRejectedAt = null;
-    user.arenaAccessRequestedAt = now;
-
-    user.arenaAccess = {
+    const nextArenaAccess = {
       status: "approved",
       approved: true,
       approvedAt: now,
@@ -252,16 +311,29 @@ export async function POST(request: NextRequest) {
       rejectionReason: "",
     };
 
-    user.markModified("arenaAccess");
-    await user.save();
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          arenaApprovalStatus: "approved",
+          isLabApproved: true,
+          arenaApprovalReason: "Auto-approved",
+          arenaApprovedAt: now,
+          arenaApprovedBy: "System (Auto-Approved)",
+          arenaRejectedAt: null,
+          arenaAccessRequestedAt: now,
+          arenaAccess: nextArenaAccess,
+        },
+      }
+    );
 
     return NextResponse.json({
       success: true,
       message: "Arena access is approved.",
       data: {
         userId: user._id,
-        arenaApprovalStatus: user.arenaApprovalStatus,
-        arenaAccess: user.arenaAccess,
+        arenaApprovalStatus: "approved",
+        arenaAccess: nextArenaAccess,
       },
     });
 

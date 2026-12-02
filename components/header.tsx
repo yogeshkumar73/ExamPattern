@@ -43,6 +43,7 @@ import {
   Home as HomeIcon,
   Film,
   Search,
+  Lock,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -87,6 +88,7 @@ type Session = {
 
 export function Header() {
   const { currentStep, setStep, isRegistered, isAdmin, setAdmin, setRegistered, sessionUser, setSessionUser } = useNav()
+  const isEffectiveAdmin = isAdmin || (sessionUser as any)?.role === "admin"
 
   const [session, setSession] = useState<Session>(null)
   const [isAdminDialogOpen, setAdminDialogOpen] = useState(false)
@@ -487,10 +489,30 @@ const currentIndex = useMemo(
                   <Sparkles className="h-4 w-4" /> AI Guider
                 </MenubarItem>
                 <MenubarItem onClick={() => setStep("manim")} className="cursor-pointer gap-2 font-bold text-cyan-500 hover:text-cyan-400">
-                  <Film className="h-4 w-4" /> PDF to Manim Video
+                  <Film className="h-4 w-4 shrink-0" />
+                  <span className="truncate">PDF to Manim Video</span>
+                  {isEffectiveAdmin ? (
+                    <span className="ml-auto text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                      Admin
+                    </span>
+                  ) : (
+                    <span className="ml-auto inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                      <Lock className="h-2.5 w-2.5" /> Locked
+                    </span>
+                  )}
                 </MenubarItem>
                 <MenubarItem onClick={() => setStep("brave-search")} className="cursor-pointer gap-2 font-bold text-orange-500 hover:text-orange-400">
-                  <Search className="h-4 w-4" /> Brave ML Pattern Search
+                  <Search className="h-4 w-4 shrink-0" />
+                  <span className="truncate">Brave ML Pattern Search</span>
+                  {isEffectiveAdmin ? (
+                    <span className="ml-auto text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                      Admin
+                    </span>
+                  ) : (
+                    <span className="ml-auto inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                      <Lock className="h-2.5 w-2.5" /> Locked
+                    </span>
+                  )}
                 </MenubarItem>
               </MenubarContent>
             </MenubarMenu>
@@ -746,7 +768,17 @@ const currentIndex = useMemo(
                       }`}
                       onClick={() => { setStep("manim"); setIsMobileMenuOpen(false); }}
                     >
-                      <Film className="h-4 w-4" /> PDF to Manim Video
+                      <Film className="h-4 w-4 shrink-0" />
+                      <span className="truncate">PDF to Manim Video</span>
+                      {isEffectiveAdmin ? (
+                        <span className="ml-auto text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                          Admin
+                        </span>
+                      ) : (
+                        <span className="ml-auto inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                          <Lock className="h-2.5 w-2.5" /> Locked
+                        </span>
+                      )}
                     </Button>
                     <Button
                       variant="ghost"
@@ -757,7 +789,17 @@ const currentIndex = useMemo(
                       }`}
                       onClick={() => { setStep("brave-search"); setIsMobileMenuOpen(false); }}
                     >
-                      <Search className="h-4 w-4" /> Brave ML Pattern Search
+                      <Search className="h-4 w-4 shrink-0" />
+                      <span className="truncate">Brave ML Pattern Search</span>
+                      {isEffectiveAdmin ? (
+                        <span className="ml-auto text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                          Admin
+                        </span>
+                      ) : (
+                        <span className="ml-auto inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                          <Lock className="h-2.5 w-2.5" /> Locked
+                        </span>
+                      )}
                     </Button>
                   </div>
 

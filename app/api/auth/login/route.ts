@@ -76,7 +76,9 @@ export async function POST(req: Request) {
     try {
       await dbConnect();
 
-      const user = await User.findOne({ email }).select("+password");
+      const user = await User.findOne({ email })
+        .select("+password -battleHistory")
+        .maxTimeMS(8000);
 
       if (!user) {
         return NextResponse.json(
@@ -117,72 +119,92 @@ export async function POST(req: Request) {
         );
       }
 
+      const safePhoto =
+        typeof user.photoUrl === "string" && user.photoUrl.length <= 32_000
+          ? user.photoUrl
+          : "";
+      const canonicalId = String(user._id);
+
       return NextResponse.json({
         message: "Login successful",
-       user: {
-  id: user._id,
-  name: user.name,
-  email: user.email,
-  phone: user.phone ?? "",
-  photoUrl: user.photoUrl ?? "",
-  branch: user.branch ?? "",
-  bio: user.bio ?? "",
-  stream: user.stream ?? "",
-  course: user.course ?? "",
-  department: user.department ?? "",
-  grade: user.grade ?? "",
-  role: user.role ?? "student",
+        userId: canonicalId,
+        user: {
+          id: canonicalId,
+          _id: canonicalId,
+          userId: canonicalId,
+          name: user.name,
+          email: user.email,
+          phone: user.phone ?? "",
+          photoUrl: safePhoto,
+          branch: user.branch ?? "",
+          bio: user.bio ?? "",
+          stream: user.stream ?? "",
+          course: user.course ?? "",
+          department: user.department ?? "",
+          grade: user.grade ?? "",
+          role: user.role ?? "student",
 
-  profileComplete: Boolean(
-    user.profileComplete ||
-    (user.stream && user.course && String(user.stream).trim() !== "" && String(user.course).trim() !== "")
-  ),
-  status: user.status ?? "Active",
+          profileComplete: Boolean(
+            user.profileComplete ||
+            (user.stream && user.course && String(user.stream).trim() !== "" && String(user.course).trim() !== "")
+          ),
+          status: user.status ?? "Active",
 
-  // Arena access flags
-  isLabApproved: user.isLabApproved ?? false,
+          // Arena access flags (auto-approved by default)
+          isLabApproved: user.isLabApproved ?? true,
 
-  arenaApprovalStatus:
-    user.arenaApprovalStatus ?? "pending",
+          arenaApprovalStatus:
+            user.arenaApprovalStatus ?? "approved",
 
-  arenaApprovalReason:
-    user.arenaApprovalReason ?? "",
+          arenaApprovalReason:
+            user.arenaApprovalReason ?? "",
 
-  arenaAccessRequestedAt:
-    user.arenaAccessRequestedAt ?? null,
+          arenaAccessRequestedAt:
+            user.arenaAccessRequestedAt ?? null,
 
-  arenaApprovedAt:
-    user.arenaApprovedAt ?? null,
+          arenaApprovedAt:
+            user.arenaApprovedAt ?? null,
 
-  arenaRejectedAt:
-    user.arenaRejectedAt ?? null,
+          arenaRejectedAt:
+            user.arenaRejectedAt ?? null,
 
-  // Return the complete arenaAccess object
-  arenaAccess: {
-    status:
-      user.arenaAccess?.status ??
-      user.arenaApprovalStatus ??
-      "pending",
+          arenaAccess: {
+            status:
+              user.arenaAccess?.status ??
+              user.arenaApprovalStatus ??
+              "approved",
 
-    approved:
-      user.arenaAccess?.approved ??
-      user.isLabApproved ??
-      false,
+            approved:
+              user.arenaAccess?.approved ??
+              user.isLabApproved ??
+              true,
 
-    approvedAt:
-      user.arenaAccess?.approvedAt ??
-      user.arenaApprovedAt ??
-      null,
+            approvedAt:
+              user.arenaAccess?.approvedAt ??
+              user.arenaApprovedAt ??
+              null,
 
-    rejectedAt:
-      user.arenaAccess?.rejectedAt ??
-      user.arenaRejectedAt ??
-      null,
-  },
+            rejectedAt:
+              user.arenaAccess?.rejectedAt ??
+              user.arenaRejectedAt ??
+              null,
+          },
 
-  points: user.points ?? 0,
-  rank: user.rank ?? "Bronze",
-}
+          points: user.points ?? 0,
+          xp: user.xp ?? 0,
+          level: user.level ?? 1,
+          coins: user.coins ?? 0,
+          arenaPoints: user.arenaPoints ?? 1200,
+          arenaRank: user.arenaRank ?? "Bronze",
+          wins: user.wins ?? 0,
+          losses: user.losses ?? 0,
+          winRate: user.winRate ?? 0,
+          totalBattles: user.totalBattles ?? 0,
+          currentStreak: user.currentStreak ?? 0,
+          accuracy: user.accuracy ?? 0,
+          rank: user.rank ?? "Bronze",
+          referralCode: user.referralCode ?? "",
+        },
       });
     } catch (dbErr) {
       console.error("Database Error:", dbErr);

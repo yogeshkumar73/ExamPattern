@@ -24,6 +24,7 @@ import { StudentTournaments } from "./student-tournaments"
 import { FriendsPanel } from "./friends-panel"
 import { CustomExamArena } from "./custom-exam-arena"
 import { VisitProfileModal } from "./visit-profile-modal"
+import { getStoredSession } from "@/lib/session-storage"
 import type { LiveMatchSummary, MatchmakingResponse, MatchOpponentInfo } from "@/lib/types/matchmaking"
 
 interface ArenaUser {
@@ -38,6 +39,7 @@ interface ArenaUser {
   arenaRank: string
   wins: number
   losses: number
+  draws?: number
   winRate: number
   currentStreak: number
   badges: string[]
@@ -46,6 +48,11 @@ interface ArenaUser {
   battleHistory: any[]
   accuracy: number
   totalBattles?: number
+  gender?: string
+  city?: string
+  country?: string
+  leaderboardRank?: number
+  arenaLeaderboardRank?: number
 }
 
 interface BattleArenaProps {
@@ -89,16 +96,18 @@ const RANK_ICONS: Record<string, string> = {
 }
 
 function XPBar({ xp, level }: { xp: number; level: number }) {
+  const safeXp = Math.max(0, xp || 0)
+  const effectiveLevel = Math.max(level || 1, Math.floor(Math.sqrt(safeXp / 100)) + 1)
   const xpForLevel = (l: number) => l * l * 100
-  const currentXP = xp - xpForLevel(level - 1)
-  const neededXP = xpForLevel(level) - xpForLevel(level - 1)
+  const currentXP = Math.max(0, safeXp - xpForLevel(effectiveLevel - 1))
+  const neededXP = Math.max(100, xpForLevel(effectiveLevel) - xpForLevel(effectiveLevel - 1))
   const pct = Math.min(100, Math.round((currentXP / neededXP) * 100))
 
   return (
     <div className="space-y-1">
       <div className="flex justify-between text-xs text-white/60">
-        <span>Level {level}</span>
-        <span>{currentXP}/{neededXP} XP</span>
+        <span>Level {effectiveLevel}</span>
+        <span>{currentXP.toLocaleString()}/{neededXP.toLocaleString()} XP</span>
       </div>
       <div className="h-2 bg-white/10 rounded-full overflow-hidden">
         <div
@@ -181,10 +190,11 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
   }, [])
   
   // Arena Approval Status — admins are always approved
-  const [arenaApprovalStatus, setArenaApprovalStatus] = useState<'pending' | 'approved' | 'rejected' | null>(
+  const [arenaApprovalStatus, setArenaApprovalStatus] = useState<'pending' | 'approved' | 'rejected' | 'suspended' | null>(
     isEffectiveAdmin ? 'approved' : null
   )
   const [approvalMessage, setApprovalMessage] = useState('')
+  const [requestingArenaAccess, setRequestingArenaAccess] = useState(false)
   
   // Battle setup state
   const [selectedMode, setSelectedMode] = useState('coding')
@@ -230,19 +240,34 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
   useEffect(() => {
     const loadUser = async () => {
       setLoading(true)
-      try {
-        const saved = localStorage.getItem('aura_session')
-        if (!saved) { setLoading(false); return }
-        const session = JSON.parse(saved)
-        const email = session?.user?.email
-        if (!email) { setLoading(false); return }
+      const storedSession = getStoredSession()
+      const sessionUser = storedSession?.user
+      const effectiveEmail = userEmail || sessionUser?.email || ""
+      const effectiveUserId =
+        (userId && !String(userId).startsWith("USR-") ? userId : "") ||
+        (sessionUser?.id && !String(sessionUser.id).startsWith("USR-") ? sessionUser.id : "") ||
+        userId ||
+        sessionUser?.id ||
+        ""
 
-        const res = await fetch(`/api/profile?email=${email}`)
+      if (!effectiveEmail && !effectiveUserId) {
+        setLoading(false)
+        return
+      }
+
+      try {
+        const isObjectId = /^[0-9a-fA-F]{24}$/.test(String(effectiveUserId || ""))
+        const profileQuery = isObjectId
+          ? `userId=${encodeURIComponent(effectiveUserId)}&compact=1`
+          : effectiveEmail
+            ? `email=${encodeURIComponent(effectiveEmail)}&compact=1`
+            : `userId=${encodeURIComponent(effectiveUserId)}&compact=1`
+        const res = await fetch(`/api/profile?${profileQuery}`)
         const data = await res.json()
         if (data.user) {
           const u = data.user
           setArenaUser({
-            id: u._id || u.id,
+            id: String(u._id || u.id),
             name: u.name,
             email: u.email,
             avatar: u.photoUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(u.name)}&background=6366f1&color=fff&size=128`,
@@ -253,6 +278,7 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
             arenaRank: u.arenaRank || 'Unranked',
             wins: u.wins || 0,
             losses: u.losses || 0,
+            draws: u.draws || 0,
             winRate: u.winRate || 0,
             currentStreak: u.currentStreak || 0,
             badges: u.badges || [],
@@ -260,43 +286,56 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
             gameStats: u.gameStats || {},
             battleHistory: u.battleHistory || [],
             accuracy: u.accuracy || 0,
+            totalBattles: u.totalBattles || ((u.wins || 0) + (u.losses || 0) + (u.draws || 0)),
+            gender: u.gender || '',
+            city: u.city || '',
+            country: u.country || '',
+            leaderboardRank: u.leaderboardRank,
+            arenaLeaderboardRank: u.arenaLeaderboardRank,
           })
+
+          // Immediately unlock from profile payload if approved, then confirm via arena-status
+          if (isEffectiveAdmin || u.arenaCanAccess || u.arenaApprovalStatus === 'approved') {
+            setArenaApprovalStatus('approved')
+          } else if (u.arenaApprovalStatus) {
+            setArenaApprovalStatus(u.arenaApprovalStatus)
+          }
 
           // Check arena approval status — skip for admins (already approved)
           const currentUserId = u.id || u._id
-          if (currentUserId && !isAdmin) {
+          if (currentUserId && !isEffectiveAdmin) {
             const userIdStr = currentUserId.toString();
-            const statusRes = await fetch(`/api/user/arena-status?userId=${userIdStr}`)
+            const statusRes = await fetch(`/api/user/arena-status?userId=${encodeURIComponent(userIdStr)}`)
             if (statusRes.ok) {
               const statusData = await statusRes.json()
-              setArenaApprovalStatus(statusData.data.arenaApprovalStatus)
-              if (statusData.data.arenaApprovalReason) {
+              if (statusData?.data?.arenaApprovalStatus) {
+                setArenaApprovalStatus(statusData.data.arenaApprovalStatus)
+              }
+              if (statusData?.data?.arenaApprovalReason) {
                 setApprovalMessage(statusData.data.arenaApprovalReason)
               }
             }
           }
         }
       } catch (e) {
-        // fallback: create guest arena user
-        const saved = localStorage.getItem('aura_session')
-        if (saved) {
-          const s = JSON.parse(saved)
-          setArenaUser({
-            id: s.user?.id || 'guest',
-            name: s.user?.name || 'Guest',
-            email: s.user?.email || '',
-            avatar: `https://ui-avatars.com/api/?name=Guest&background=6366f1&color=fff`,
-            xp: 0, level: 1, coins: 0, arenaPoints: 0, arenaRank: 'Unranked',
-            wins: 0, losses: 0, winRate: 0, currentStreak: 0,
-            badges: [], achievements: [], gameStats: {}, battleHistory: [], accuracy: 0,
-          })
-        }
+        // fallback: preserve email/id so friends and duel sections can still resolve the real user
+        const fallbackId = effectiveUserId || effectiveEmail || 'guest'
+        const fallbackName = sessionUser?.name || 'Guest'
+        setArenaUser({
+          id: fallbackId,
+          name: fallbackName,
+          email: effectiveEmail,
+          avatar: sessionUser?.photoUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(fallbackName)}&background=6366f1&color=fff`,
+          xp: 0, level: 1, coins: 0, arenaPoints: 0, arenaRank: 'Unranked',
+          wins: 0, losses: 0, winRate: 0, currentStreak: 0,
+          badges: [], achievements: [], gameStats: {}, battleHistory: [], accuracy: 0,
+        })
       } finally {
         setLoading(false)
       }
     }
     loadUser()
-  }, [userId])
+  }, [userId, userEmail, isAdmin])
 
   // Real live matches & online user count polling (lobby only, skips when hidden or unchanged)
   useEffect(() => {
@@ -1424,7 +1463,7 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                           ? 'text-red-400'
                           : 'text-blue-400'
                       }`} />
-                      <div>
+                      <div className="flex-1">
                         <h3 className={`font-black text-lg ${
                           arenaApprovalStatus === 'pending'
                             ? 'text-yellow-300'
@@ -1436,15 +1475,50 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                             ? '⏳ Approval Pending'
                             : arenaApprovalStatus === 'rejected'
                             ? '❌ Arena Access Denied'
+                            : arenaApprovalStatus === 'suspended'
+                            ? '⛔ Arena Access Suspended'
                             : '🔓 Request Arena Access'}
                         </h3>
                         <p className="text-white/70 text-sm mt-1">
                           {arenaApprovalStatus === 'pending'
-                            ? 'Your arena access request is being reviewed by administrators. You will be able to battle once approved.'
-                            : arenaApprovalStatus === 'rejected'
+                            ? 'Your arena access request is pending. Click below to auto-approve and unlock the Battle Arena.'
+                            : arenaApprovalStatus === 'rejected' || arenaApprovalStatus === 'suspended'
                             ? approvalMessage || 'Your arena access request was not approved. Contact an administrator for more information.'
                             : 'Request access to the battle arena to compete with other students.'}
                         </p>
+                        {(!arenaApprovalStatus || arenaApprovalStatus === 'pending') && arenaUser?.id && (
+                          <Button
+                            size="sm"
+                            disabled={requestingArenaAccess}
+                            onClick={async () => {
+                              setRequestingArenaAccess(true)
+                              try {
+                                const res = await fetch('/api/user/arena-status', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ userId: arenaUser.id, action: 'request' }),
+                                })
+                                const data = await res.json()
+                                if (res.ok && data?.data?.arenaApprovalStatus === 'approved') {
+                                  setArenaApprovalStatus('approved')
+                                  setApprovalMessage('')
+                                }
+                              } catch (_) {
+                              } finally {
+                                setRequestingArenaAccess(false)
+                              }
+                            }}
+                            className="mt-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold"
+                          >
+                            {requestingArenaAccess ? (
+                              <>
+                                <Loader2 className="w-4 h-4 mr-2 animate-spin" /> Approving...
+                              </>
+                            ) : (
+                              'Unlock Battle Arena'
+                            )}
+                          </Button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1605,7 +1679,7 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                     mode: duelMode,
                     difficulty: duelDifficulty,
                     battleType: '1v1',
-                    opponent: friend,
+                    opponent: { ...friend, id: friend.id || friend._id },
                     duelId,
                   })
                   setInBattle(true)

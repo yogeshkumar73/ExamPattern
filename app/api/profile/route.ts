@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import mongoose from "mongoose";
 import dbConnect from "@/lib/mongodb";
 import User from "@/models/User";
 import { mockUsers } from "@/lib/mockDb";
@@ -66,7 +67,11 @@ export async function PUT(req: Request) {
     if (updates && (updates.xp || updates.wins || updates.losses !== undefined || updates.arenaPoints !== undefined || updates.level)) {
       try {
         await dbConnect();
-        const query = userId ? { _id: userId } : { email };
+        const query = userId
+        ? mongoose.isValidObjectId(userId)
+          ? { _id: new mongoose.Types.ObjectId(userId) }
+          : { $or: [{ customId: userId }, { email: String(userId).trim().toLowerCase() }] }
+        : { email: String(email || "").trim().toLowerCase() };
         const updateFields: Record<string, any> = {
           ...(updates.xp !== undefined && { xp: updates.xp }),
           ...(updates.wins !== undefined && { wins: updates.wins }),
@@ -128,9 +133,16 @@ export async function PUT(req: Request) {
 
     try {
       await dbConnect();
-      const query = userId ? { _id: userId } : { email };
+      const query = userId
+        ? mongoose.isValidObjectId(userId)
+          ? { _id: new mongoose.Types.ObjectId(userId) }
+          : { $or: [{ customId: userId }, { email: String(userId).trim().toLowerCase() }] }
+        : { email: String(email || "").trim().toLowerCase() };
 
-      const existingUser = await User.findOne(query);
+      const existingUser = await User.findOne(query)
+        .select("stream course city country countryCode")
+        .maxTimeMS(8000)
+        .lean() as any;
       if (!existingUser) {
         return NextResponse.json({ message: "User not found." }, { status: 404, headers: HTTP2_HEADERS });
       }
@@ -171,8 +183,12 @@ export async function PUT(req: Request) {
       const user = await User.findOneAndUpdate(
         query,
         { $set: updateFields },
-        { new: true, runValidators: true }
-      );
+        {
+          new: true,
+          runValidators: true,
+          projection: { password: 0, battleHistory: 0 },
+        }
+      ).maxTimeMS(8000);
 
       if (!user) {
         return NextResponse.json({ message: "User not found." }, { status: 404, headers: HTTP2_HEADERS });
@@ -317,6 +333,7 @@ export async function GET(req: Request) {
     const { searchParams } = new URL(req.url);
     const email = searchParams.get("email");
     const userId = searchParams.get("userId");
+    const compact = searchParams.get("compact") === "1";
     const isVisitorParam = searchParams.get("visitor") === "true";
     const requesterId = searchParams.get("requesterId");
     const requesterEmail = searchParams.get("requesterEmail");
@@ -327,17 +344,179 @@ export async function GET(req: Request) {
 
     try {
       await dbConnect();
-      const mongoose = (await import("mongoose")).default;
       let query: any = {};
       if (userId) {
         const safeRegex = new RegExp(`^${userId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, "i");
         query = mongoose.isValidObjectId(userId)
-          ? { _id: userId }
-          : { $or: [{ customId: userId }, { email: userId }, { name: safeRegex }] };
-      } else {
-        query = { email };
+          ? { _id: new mongoose.Types.ObjectId(userId) }
+          : { $or: [{ customId: userId }, { email: userId.trim().toLowerCase() }, { name: safeRegex }] };
+      } else if (email) {
+        query = { email: email.trim().toLowerCase() };
       }
-      const user = await User.findOne(query).select("-password");
+
+      if (compact) {
+        const compactUsers = await User.aggregate([
+          { $match: query },
+          { $limit: 1 },
+          {
+            $project: {
+              name: 1,
+              email: 1,
+              gender: 1,
+              photoUrl: {
+                $cond: {
+                  if: {
+                    $and: [
+                      { $eq: [{ $type: "$photoUrl" }, "string"] },
+                      { $lte: [{ $strLenCP: "$photoUrl" }, 32000] },
+                    ],
+                  },
+                  then: "$photoUrl",
+                  else: "",
+                },
+              },
+              xp: 1,
+              points: 1,
+              level: 1,
+              coins: 1,
+              arenaPoints: 1,
+              arenaRank: 1,
+              wins: 1,
+              losses: 1,
+              draws: 1,
+              winRate: 1,
+              totalBattles: 1,
+              totalCorrect: 1,
+              accuracy: 1,
+              currentStreak: 1,
+              bestStreak: 1,
+              badges: 1,
+              gameStats: 1,
+              battleHistory: { $slice: [{ $ifNull: ["$battleHistory", []] }, -10] },
+              city: 1,
+              country: 1,
+              countryCode: 1,
+              referralCode: 1,
+              referralCount: 1,
+              referralEarnings: 1,
+              arenaApprovalStatus: 1,
+              arenaAccess: 1,
+              status: 1,
+              role: 1,
+            },
+          },
+        ]).option({ maxTimeMS: 8000 });
+
+        const cu = compactUsers[0];
+        if (cu) {
+          const userPoints = Math.max(cu.xp || 0, cu.points || 0);
+          const dynamicRank = computeRankTier(userPoints);
+          const dynamicArenaRank =
+            cu.arenaRank && cu.arenaRank !== "Unranked"
+              ? cu.arenaRank
+              : computeArenaRank(cu.arenaPoints ?? 0);
+          const totalBattles = (cu.wins || 0) + (cu.losses || 0) + (cu.draws || 0);
+          const winRate =
+            totalBattles > 0
+              ? Number((((cu.wins || 0) / totalBattles) * 100).toFixed(2))
+              : (cu.winRate || 0);
+
+          let leaderboardRank = 1;
+          let arenaLeaderboardRank = 1;
+          try {
+            const [lbAhead, arenaAhead] = await Promise.all([
+              User.countDocuments({
+                $or: [{ xp: { $gt: userPoints } }, { points: { $gt: userPoints } }],
+              }).maxTimeMS(3000),
+              User.countDocuments({
+                arenaPoints: { $gt: cu.arenaPoints || 0 },
+              }).maxTimeMS(3000),
+            ]);
+            leaderboardRank = lbAhead + 1;
+            arenaLeaderboardRank = arenaAhead + 1;
+          } catch (_) {}
+
+          const recentHistory = Array.isArray(cu.battleHistory)
+            ? [...cu.battleHistory].reverse()
+            : [];
+
+          return NextResponse.json(
+            {
+              protocol: "HTTP/2",
+              user: {
+                id: String(cu._id),
+                _id: String(cu._id),
+                userId: String(cu._id),
+                name: cu.name,
+                email: cu.email,
+                gender: cu.gender || "prefer_not_to_say",
+                photoUrl: cu.photoUrl || "",
+                avatar: cu.photoUrl || "",
+                xp: cu.xp ?? userPoints,
+                points: userPoints,
+                level: Math.max(cu.level ?? 1, Math.floor(Math.sqrt(Math.max(0, cu.xp ?? userPoints) / 100)) + 1),
+                coins: cu.coins ?? 0,
+                arenaPoints: cu.arenaPoints ?? 1200,
+                rank: dynamicRank,
+                arenaRank: dynamicArenaRank,
+                leaderboardRank,
+                arenaLeaderboardRank,
+                wins: cu.wins ?? 0,
+                losses: cu.losses ?? 0,
+                draws: cu.draws ?? 0,
+                winRate,
+                totalBattles: cu.totalBattles ?? totalBattles,
+                totalCorrect: cu.totalCorrect ?? 0,
+                accuracy: cu.accuracy ?? 0,
+                currentStreak: cu.currentStreak ?? 0,
+                bestStreak: cu.bestStreak ?? 0,
+                badges: cu.badges || [],
+                achievements: [],
+                gameStats: cu.gameStats || {},
+                battleHistory: recentHistory,
+                city: cu.city || "Kanpur",
+                country: cu.country || "India",
+                countryCode: cu.countryCode || "IN",
+                referralCode:
+                  cu.referralCode ?? `TEAM-${String(cu._id).substring(18).toUpperCase()}`,
+                referralCount: cu.referralCount ?? 0,
+                referralEarnings: cu.referralEarnings ?? 0,
+                arenaApprovalStatus: cu.arenaApprovalStatus || "approved",
+                arenaCanAccess:
+                  cu.status !== "Suspended" &&
+                  (cu.arenaApprovalStatus === "approved" ||
+                    cu.arenaAccess?.approved === true ||
+                    cu.role === "admin"),
+              },
+            },
+            { headers: HTTP2_HEADERS }
+          );
+        }
+      }
+
+      // Guard against oversized legacy base64 photoUrl blobs (>120KB) stalling non-compact GET
+      const users = await User.aggregate([
+        { $match: query },
+        { $limit: 1 },
+        {
+          $addFields: {
+            photoUrl: {
+              $cond: {
+                if: {
+                  $and: [
+                    { $eq: [{ $type: "$photoUrl" }, "string"] },
+                    { $lte: [{ $strLenCP: "$photoUrl" }, 120000] },
+                  ],
+                },
+                then: "$photoUrl",
+                else: "",
+              },
+            },
+          },
+        },
+        { $project: { password: 0 } },
+      ]).option({ maxTimeMS: 8000 });
+      const user = users[0];
       if (user) {
         const userPoints = Math.max(user.xp || 0, user.points || 0);
         const dynamicRank = computeRankTier(userPoints);
@@ -436,8 +615,9 @@ export async function GET(req: Request) {
               // ==========================
               // Public / Visitor Identity
               // ==========================
-              id: user._id,
-              userId: user._id,
+              id: String(user._id),
+              _id: String(user._id),
+              userId: String(user._id),
               name: user.name,
               photoUrl: user.photoUrl || "",
               avatar: user.photoUrl || "",

@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { Progress } from "@/components/ui/progress"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -16,23 +16,37 @@ export function AchievementsPanel({ user }: AchievementsPanelProps) {
   const [unlockedCount, setUnlockedCount] = useState(0)
   const [claimingId, setClaimingId] = useState<string | null>(null)
   const [claimSuccessMsg, setClaimSuccessMsg] = useState<string | null>(null)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const inFlightRef = useRef(false)
 
-  const fetchAchievements = async () => {
-    const userId = user?.id || user?._id
-    if (!userId) {
+  const resolvedUserId = user?.id || user?._id || user?.userId || user?.email || ""
+
+  const fetchAchievements = useCallback(async (signal?: AbortSignal) => {
+    if (!resolvedUserId) {
       setLoading(false)
       return
     }
+    if (inFlightRef.current) return
+    inFlightRef.current = true
+    setErrorMsg(null)
     try {
-      const res = await fetch(`/api/arena/achievements?userId=${encodeURIComponent(userId)}`)
+      const res = await fetch(`/api/arena/achievements?userId=${encodeURIComponent(resolvedUserId)}`, { signal })
       const data = await res.json()
-      if (data.achievements) {
+      if (!res.ok) {
+        setErrorMsg(data?.error || "Unable to load awards right now.")
+      } else if (Array.isArray(data.achievements)) {
         setAchievements(data.achievements)
         setUnlockedCount(data.achievements.filter((a: any) => a.unlocked).length)
       }
-    } catch (_) {}
-    setLoading(false)
-  }
+    } catch (err: any) {
+      if (err?.name !== "AbortError") {
+        setErrorMsg("Unable to load awards right now. Please try again.")
+      }
+    } finally {
+      inFlightRef.current = false
+      setLoading(false)
+    }
+  }, [resolvedUserId])
 
   const syncUserSession = (data: any, achIcon?: string) => {
     try {
@@ -57,15 +71,14 @@ export function AchievementsPanel({ user }: AchievementsPanelProps) {
   }
 
   const handleClaimBadge = async (achId: string, achName: string, achIcon: string) => {
-    const userId = user?.id || user?._id
-    if (!userId) return
+    if (!resolvedUserId) return
     setClaimingId(achId)
     setClaimSuccessMsg(null)
     try {
       const res = await fetch("/api/arena/achievements", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId, achievementId: achId })
+        body: JSON.stringify({ userId: resolvedUserId, achievementId: achId })
       })
       const data = await res.json()
       if (data.success) {
@@ -83,15 +96,14 @@ export function AchievementsPanel({ user }: AchievementsPanelProps) {
   }
 
   const handleScanForNewUnlocks = async () => {
-    const userId = user?.id || user?._id
-    if (!userId) return
+    if (!resolvedUserId) return
     setLoading(true)
     setClaimSuccessMsg(null)
     try {
       const res = await fetch("/api/arena/achievements", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId })
+        body: JSON.stringify({ userId: resolvedUserId })
       })
       const data = await res.json()
       if (data.newlyUnlocked?.length > 0) {
@@ -103,12 +115,16 @@ export function AchievementsPanel({ user }: AchievementsPanelProps) {
       await fetchAchievements()
     } catch (_) {
       setLoading(false)
+    } finally {
+      setLoading(false)
     }
   }
 
   useEffect(() => {
-    fetchAchievements()
-  }, [user])
+    const controller = new AbortController()
+    fetchAchievements(controller.signal)
+    return () => controller.abort()
+  }, [fetchAchievements])
 
   const claimableCount = achievements.filter((a: any) => a.eligible && !a.unlocked).length
 
@@ -167,6 +183,18 @@ export function AchievementsPanel({ user }: AchievementsPanelProps) {
             className="text-xs text-yellow-400/80 hover:text-white"
           >
             Dismiss
+          </Button>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-300 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs sm:text-sm font-bold">
+            <AlertCircle className="w-4 h-4 flex-shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => fetchAchievements()} className="border-rose-500/30 text-rose-200">
+            Retry
           </Button>
         </div>
       )}

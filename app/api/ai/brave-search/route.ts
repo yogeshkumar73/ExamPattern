@@ -4,6 +4,7 @@ import fs from "fs/promises";
 import { existsSync } from "fs";
 import path from "path";
 import crypto from "crypto";
+import { verifyAdminRequest } from "@/lib/security";
 
 export const dynamic = "force-dynamic";
 
@@ -106,6 +107,18 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const adminCheck = verifyAdminRequest(req);
+  if (!adminCheck.authorized) {
+    return NextResponse.json(
+      {
+        success: false,
+        locked: true,
+        error: "Brave ML Pattern Search is currently locked (Admin only). Student access is pending availability.",
+      },
+      { status: 403 }
+    );
+  }
+
   let tempJobPath = "";
   try {
     const body = await req.json();

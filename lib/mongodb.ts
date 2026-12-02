@@ -21,6 +21,13 @@ const cached = global.mongooseCache ?? {
 
 global.mongooseCache = cached;
 
+const MONGO_CLIENT_OPTIONS = {
+  serverSelectionTimeoutMS: 10000,
+  connectTimeoutMS: 10000,
+  socketTimeoutMS: 20000,
+  maxPoolSize: 10,
+};
+
 /**
  * MongoDB Native Client (Auth.js)
  */
@@ -30,14 +37,17 @@ const mongoUri = process.env.MONGODB_URI;
 if (mongoUri) {
   if (process.env.NODE_ENV === "development") {
     if (!global.mongoClient) {
-      const client = new MongoClient(mongoUri);
+      const client = new MongoClient(mongoUri, MONGO_CLIENT_OPTIONS);
       global.mongoClient = client;
-      clientPromise = client.connect();
+      clientPromise = client.connect().catch((err) => {
+        global.mongoClient = undefined;
+        throw err;
+      });
     } else {
       clientPromise = Promise.resolve(global.mongoClient);
     }
   } else {
-    const client = new MongoClient(mongoUri);
+    const client = new MongoClient(mongoUri, MONGO_CLIENT_OPTIONS);
     clientPromise = client.connect();
   }
 }
@@ -53,11 +63,14 @@ export async function getMongoClient(): Promise<MongoClient> {
     throw new Error("MONGODB_URI is not defined.");
   }
 
-  const client = new MongoClient(uri);
+  const client = new MongoClient(uri, MONGO_CLIENT_OPTIONS);
 
   global.mongoClient = client;
 
-  clientPromise = client.connect();
+  clientPromise = client.connect().catch((err) => {
+    global.mongoClient = undefined;
+    throw err;
+  });
 
   return clientPromise;
 }
@@ -72,8 +85,12 @@ export default async function dbConnect(): Promise<typeof mongoose> {
     return mongoose;
   }
 
-  if (cached.conn) {
-    return cached.conn;
+  // Clear stale cached connection if Mongoose disconnected or is disconnecting
+  if (mongoose.connection.readyState === 0 || mongoose.connection.readyState === 3) {
+    cached.conn = null;
+    if (mongoose.connection.readyState === 0) {
+      cached.promise = null;
+    }
   }
 
   const uri = process.env.MONGODB_URI;
@@ -85,8 +102,10 @@ export default async function dbConnect(): Promise<typeof mongoose> {
   if (!cached.promise) {
     cached.promise = mongoose.connect(uri, {
       bufferCommands: false,
-      maxPoolSize: 10,
+      maxPoolSize: 15,
       serverSelectionTimeoutMS: 10000,
+      connectTimeoutMS: 10000,
+      socketTimeoutMS: 20000,
     });
   }
 
@@ -97,6 +116,7 @@ export default async function dbConnect(): Promise<typeof mongoose> {
 
     return cached.conn;
   } catch (err) {
+    cached.conn = null;
     cached.promise = null;
 
     console.error("❌ MongoDB Connection Error:", err);

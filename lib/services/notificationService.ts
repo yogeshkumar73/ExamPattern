@@ -1,6 +1,14 @@
+import mongoose from 'mongoose';
 import Notification from '@/models/Notification';
 import User from '@/models/User';
 import type { NotificationCategory, NotificationPriority } from '@/lib/types/social';
+
+const SAFE_AVATAR_MAX_CHARS = 32_000;
+
+function sanitizeAvatarUrl(url: unknown): string {
+  if (typeof url !== 'string') return '';
+  return url.length <= SAFE_AVATAR_MAX_CHARS ? url : '';
+}
 
 export interface CreateNotificationParams {
   userId: string;
@@ -60,7 +68,7 @@ export async function createNotification(
       recipientName,
       senderId,
       senderName,
-      senderPhotoUrl,
+      senderPhotoUrl: sanitizeAvatarUrl(senderPhotoUrl),
       senderEmail,
       title,
       message,
@@ -102,20 +110,18 @@ export async function getNotificationsForUser(
       return [];
     }
 
-    // Remove read notifications strictly belonging to this user (never touch 'all' broadcasts)
-    await Notification.deleteMany({
-      $or: targetFilters,
-      isRead: true,
-    }).catch(() => {});
-
     // Return only fresh (< 12 hours) and unread (unseen) notifications
     const query: any = {
       $or: [...targetFilters, { userId: 'all' }],
       createdAt: { $gte: twelveHoursAgo },
-      ...(unreadOnly ? { isRead: false } : { isRead: false }),
+      isRead: false,
     };
 
-    return await Notification.find(query).sort({ createdAt: -1 }).limit(100).lean();
+    return await Notification.find(query)
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .maxTimeMS(8000)
+      .lean();
   } catch (error) {
     console.error('getNotificationsForUser error:', error);
     return [];
@@ -158,20 +164,36 @@ export async function deleteNotification(notificationId: string) {
 
 export async function getRecipientsList(currentUserId?: string) {
   try {
-    const query: any = {};
-    if (currentUserId) {
-      query._id = { $ne: currentUserId };
+    const matchStage: Record<string, any> = {};
+    if (currentUserId && mongoose.isValidObjectId(currentUserId)) {
+      matchStage._id = { $ne: new mongoose.Types.ObjectId(currentUserId) };
     }
-    const users = await User.find(query, {
-      name: 1,
-      photoUrl: 1,
-      stream: 1,
-      rank: 1,
-      arenaRank: 1,
-      level: 1,
-    })
-      .limit(50)
-      .lean();
+
+    const users = await User.aggregate([
+      { $match: matchStage },
+      { $limit: 50 },
+      {
+        $project: {
+          name: 1,
+          photoUrl: {
+            $cond: {
+              if: {
+                $and: [
+                  { $eq: [{ $type: '$photoUrl' }, 'string'] },
+                  { $lte: [{ $strLenCP: '$photoUrl' }, SAFE_AVATAR_MAX_CHARS] },
+                ],
+              },
+              then: '$photoUrl',
+              else: '',
+            },
+          },
+          stream: 1,
+          rank: 1,
+          arenaRank: 1,
+          level: 1,
+        },
+      },
+    ]).option({ maxTimeMS: 8000 });
 
     // Map to secure short form ID and never expose real gmail addresses
     return users.map((u: any) => ({

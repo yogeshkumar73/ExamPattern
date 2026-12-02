@@ -125,8 +125,10 @@ export function UserOnboarding() {
           points: 0,
           rank: "Bronze",
         }
+        const primaryId = String(userObj.id || userObj._id || data.userId)
         const sessionUser = {
-          id: userObj.id || userObj._id || data.userId,
+          id: primaryId,
+          userId: primaryId,
           name: userObj.name || trimmedName,
           email: userObj.email || trimmedEmail,
           phone: userObj.phone || cleanPhone,
@@ -142,8 +144,14 @@ export function UserOnboarding() {
           role: userObj.role || "student",
           profileComplete: false,
           arenaApprovalStatus: userObj.arenaApprovalStatus || "approved",
-          points: 0,
-          rank: "Bronze",
+          points: userObj.points ?? 0,
+          xp: userObj.xp ?? 0,
+          level: userObj.level ?? 1,
+          coins: userObj.coins ?? 0,
+          arenaPoints: userObj.arenaPoints ?? 1200,
+          arenaRank: userObj.arenaRank || "Bronze",
+          rank: userObj.rank || "Bronze",
+          referralCode: userObj.referralCode || "",
         }
         const token = data.token || generateSessionToken(sessionUser.id, sessionUser.email, sessionUser.role).token
         storeSession({ user: sessionUser, token, role: sessionUser.role, isAdmin: false })
@@ -195,8 +203,10 @@ export function UserOnboarding() {
             data.user.profileComplete ||
             (data.user.stream && data.user.course && String(data.user.stream).trim() !== "" && String(data.user.course).trim() !== "")
           )
+          const primaryId = String(data.user.id || data.user._id || data.userId || "")
           const sessionUser = {
-            id: data.user.id || data.user._id,
+            id: primaryId,
+            userId: primaryId,
             name: data.user.name,
             email: data.user.email,
             phone: data.user.phone || "",
@@ -215,7 +225,16 @@ export function UserOnboarding() {
             arenaApprovalReason: data.user.arenaApprovalReason || "",
             arenaAccess: data.user.arenaAccess || { status: "approved", approved: true },
             points: data.user.points || 0,
+            xp: data.user.xp || 0,
+            level: data.user.level || 1,
+            coins: data.user.coins || 0,
+            arenaPoints: data.user.arenaPoints ?? 1200,
+            arenaRank: data.user.arenaRank || "Bronze",
+            wins: data.user.wins || 0,
+            losses: data.user.losses || 0,
+            winRate: data.user.winRate || 0,
             rank: data.user.rank || "Bronze",
+            referralCode: data.user.referralCode || "",
           }
           const token = data.token || generateSessionToken(sessionUser.id, sessionUser.email, sessionUser.role).token
           storeSession({ user: sessionUser, token, role: sessionUser.role, isAdmin: sessionUser.role === 'admin' })

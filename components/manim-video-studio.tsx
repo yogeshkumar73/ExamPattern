@@ -121,6 +121,7 @@ export function ManimVideoStudio() {
 
       const res = await fetch("/api/ai/manim-video", {
         method: "POST",
+        credentials: "include",
         body: form,
       })
       const data: ManimVideoGenerationResult = await res.json()

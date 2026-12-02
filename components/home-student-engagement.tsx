@@ -258,9 +258,20 @@ export function HomeStudentEngagement() {
   useEffect(() => {
     setMounted(true)
 
+    let inFlight = false
+    let controller: AbortController | null = null
+
     const loadTopRankers = () => {
-      fetch("/api/arena/leaderboard?limit=10&category=global")
-        .then((res) => res.json())
+      if (inFlight) return
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return
+
+      inFlight = true
+      controller = new AbortController()
+
+      fetch("/api/arena/leaderboard?limit=10&category=global", {
+        signal: controller.signal,
+      })
+        .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           const list = data?.leaderboard || data?.data?.entries
           if (Array.isArray(list) && list.length > 0) {
@@ -283,11 +294,17 @@ export function HomeStudentEngagement() {
           }
         })
         .catch((_) => {})
+        .finally(() => {
+          inFlight = false
+        })
     }
 
     loadTopRankers()
-    const pollRankers = setInterval(loadTopRankers, 8000)
-    return () => clearInterval(pollRankers)
+    const pollRankers = setInterval(loadTopRankers, 30000)
+    return () => {
+      clearInterval(pollRankers)
+      controller?.abort()
+    }
   }, [])
 
   // Dynamic realistic telemetry tick every 4 seconds

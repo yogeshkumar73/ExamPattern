@@ -31,6 +31,7 @@ class LazyServiceManager {
   private static instance: LazyServiceManager
   private services: Map<string, ManagedService> = new Map()
   private sessionHits: Map<string, number> = new Map()
+  private initialProbePromise: Promise<void> | null = null
 
   private constructor() {
     this.registerServices()
@@ -334,7 +335,7 @@ class LazyServiceManager {
       const safeCount = async (mod: any) => {
         try {
           if (!mod?.default) return 0
-          return await mod.default.countDocuments({})
+          return await mod.default.countDocuments({}).maxTimeMS(3000)
         } catch {
           return 0
         }
@@ -380,7 +381,8 @@ class LazyServiceManager {
   public async recheckService(
     serviceId: string,
     baseUrl?: string,
-    recordTelemetry = true
+    recordTelemetry = true,
+    skipDbSync = false
   ): Promise<{ ok: boolean; service: ManagedService | null; statusCode: number; latencyMs: number; details: string }> {
     const svc = this.services.get(serviceId)
     if (!svc) {
@@ -444,7 +446,7 @@ class LazyServiceManager {
             const { stdout } = await execFileAsync(
               process.env.PYTHON_EXECUTABLE || 'python',
               ['-c', 'import numpy,pandas;print(f"np:{numpy.__version__},pd:{pandas.__version__}")'],
-              { timeout: 3000 }
+              { timeout: 10000 }
             )
             ok = true
             statusCode = 200
@@ -590,7 +592,9 @@ class LazyServiceManager {
       }
     }
 
-    await this.syncDatabaseCounts()
+    if (!skipDbSync) {
+      await this.syncDatabaseCounts()
+    }
     return { ok, service: svc, statusCode, latencyMs, details }
   }
 
@@ -598,11 +602,20 @@ class LazyServiceManager {
    * Ensure services have been probed at least once when the dashboard loads.
    */
   public async ensureInitialProbes(baseUrl?: string): Promise<void> {
+    if (this.initialProbePromise) {
+      await this.initialProbePromise
+      return
+    }
     const needsProbe = Array.from(this.services.values()).some(
       (s) => !s.manualStandby && s.lastVerifiedAt === null
     )
     if (needsProbe) {
-      await this.verifyAllServices(baseUrl, true)
+      this.initialProbePromise = this.verifyAllServices(baseUrl, true)
+        .then(() => undefined)
+        .finally(() => {
+          this.initialProbePromise = null
+        })
+      await this.initialProbePromise
     } else {
       await this.syncDatabaseCounts()
     }
@@ -650,10 +663,11 @@ class LazyServiceManager {
     for (let i = 0; i < ids.length; i += 3) {
       const chunk = ids.slice(i, i + 3)
       const chunkSettled = await Promise.allSettled(
-        chunk.map((id) => this.recheckService(id, baseUrl, recordTelemetry))
+        chunk.map((id) => this.recheckService(id, baseUrl, recordTelemetry, true))
       )
       settled.push(...chunkSettled)
     }
+    await this.syncDatabaseCounts()
 
     let verifiedCount = 0
     let healthyCount = 0

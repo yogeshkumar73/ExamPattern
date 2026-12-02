@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect, useCallback } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { Trophy, TrendingUp, TrendingDown, Minus, Crown, Star, Zap, Target, Activity, RefreshCw, Clock, Eye, UserCheck, ExternalLink } from "lucide-react"
 import { VisitProfileModal } from "./visit-profile-modal"
 
@@ -127,6 +127,7 @@ export function ArenaLeaderboard({
   // Visit user profile modal state
   const [selectedProfileUser, setSelectedProfileUser] = useState<any | null>(null)
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false)
+  const inFlightRef = useRef(false)
 
   const handleVisitProfile = (player: any) => {
     setSelectedProfileUser(player)
@@ -134,6 +135,9 @@ export function ArenaLeaderboard({
   }
 
   const fetchLeaderboard = useCallback(async (isAuto = false) => {
+    if (inFlightRef.current) return
+    inFlightRef.current = true
+
     if (isAuto) {
       setIsUpdating(true)
     } else {
@@ -160,6 +164,7 @@ export function ArenaLeaderboard({
       console.warn("Could not load leaderboard:", e)
       setLeaderboard([])
     } finally {
+      inFlightRef.current = false
       setLoading(false)
       setIsUpdating(false)
       setTimeout(() => setAnimate(true), 60)
@@ -175,17 +180,18 @@ export function ArenaLeaderboard({
   // 2-minute dynamic interval countdown
   useEffect(() => {
     const timer = setInterval(() => {
-      setSecondsUntilUpdate((prev) => {
-        if (prev <= 1) {
-          fetchLeaderboard(true)
-          return 120 // Reset to 2 minutes
-        }
-        return prev - 1
-      })
+      setSecondsUntilUpdate((prev) => (prev <= 1 ? 0 : prev - 1))
     }, 1000)
 
     return () => clearInterval(timer)
-  }, [fetchLeaderboard])
+  }, [])
+
+  useEffect(() => {
+    if (secondsUntilUpdate === 0) {
+      setSecondsUntilUpdate(120)
+      fetchLeaderboard(true)
+    }
+  }, [secondsUntilUpdate, fetchLeaderboard])
 
   const top3 = leaderboard.slice(0, 3)
   const rest = leaderboard.slice(3, 10) // Exactly ranks 4 to 10
@@ -234,10 +240,8 @@ export function ArenaLeaderboard({
               const player = top3[pos - 1]
               if (!player) return null
               const isCurrentUser =
-                (currentUserId && player.userId === currentUserId) ||
-                (currentUserName && player.name && player.name.toLowerCase() === currentUserName.toLowerCase()) ||
-                (currentUserEmail && player.email && player.email.toLowerCase() === currentUserEmail.toLowerCase()) ||
-                (player.name && player.name.toLowerCase() === 'yogesh')
+                (currentUserId && player.userId && String(player.userId) === String(currentUserId)) ||
+                (currentUserEmail && player.email && player.email.toLowerCase() === currentUserEmail.toLowerCase())
 
               return (
                 <div 
@@ -343,10 +347,8 @@ export function ArenaLeaderboard({
             {rest.map((player, idx) => {
               const rank = idx + 4
               const isCurrentUser =
-                (currentUserId && player.userId === currentUserId) ||
-                (currentUserName && player.name && player.name.toLowerCase() === currentUserName.toLowerCase()) ||
-                (currentUserEmail && player.email && player.email.toLowerCase() === currentUserEmail.toLowerCase()) ||
-                (player.name && player.name.toLowerCase() === 'yogesh')
+                (currentUserId && player.userId && String(player.userId) === String(currentUserId)) ||
+                (currentUserEmail && player.email && player.email.toLowerCase() === currentUserEmail.toLowerCase())
               return (
                 <div
                   key={player.userId || `rank-${rank}`}

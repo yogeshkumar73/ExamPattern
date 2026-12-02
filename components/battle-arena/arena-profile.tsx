@@ -32,15 +32,17 @@ function StatCard({ label, value, color, icon: Icon }: any) {
 }
 
 function XPBar({ xp, level }: { xp: number; level: number }) {
+  const safeXp = Math.max(0, xp || 0)
+  const effectiveLevel = Math.max(level || 1, Math.floor(Math.sqrt(safeXp / 100)) + 1)
   const xpForLevel = (l: number) => l * l * 100
-  const currentXP = xp - xpForLevel(level - 1)
-  const neededXP = xpForLevel(level) - xpForLevel(level - 1)
+  const currentXP = Math.max(0, safeXp - xpForLevel(effectiveLevel - 1))
+  const neededXP = Math.max(100, xpForLevel(effectiveLevel) - xpForLevel(effectiveLevel - 1))
   const pct = Math.min(100, Math.round((currentXP / neededXP) * 100))
 
   return (
     <div className="space-y-1.5">
       <div className="flex justify-between text-xs font-bold">
-        <span className="text-indigo-400">Level {level}</span>
+        <span className="text-indigo-400">Level {effectiveLevel}</span>
         <span className="text-white/50">{currentXP.toLocaleString()} / {neededXP.toLocaleString()} XP</span>
       </div>
       <div className="h-3 bg-white/10 rounded-full overflow-hidden">
@@ -49,7 +51,7 @@ function XPBar({ xp, level }: { xp: number; level: number }) {
           style={{ width: `${pct}%` }}
         />
       </div>
-      <div className="text-right text-[10px] text-white/30">{pct}% to Level {level + 1}</div>
+      <div className="text-right text-[10px] text-white/30">{pct}% to Level {effectiveLevel + 1}</div>
     </div>
   )
 }
@@ -142,8 +144,15 @@ export function ArenaProfile({ user, onRefresh }: ArenaProfileProps) {
             )}
           </div>
 
-          <div className={`inline-block mt-3 px-4 py-1.5 rounded-full text-sm font-black bg-gradient-to-r ${rankGradient} text-white`}>
-            {user.arenaRank}
+          <div className="flex items-center justify-center gap-2 mt-3 flex-wrap">
+            <div className={`inline-block px-4 py-1.5 rounded-full text-sm font-black bg-gradient-to-r ${rankGradient} text-white`}>
+              {user.arenaRank}
+            </div>
+            {user.arenaLeaderboardRank && (
+              <div className="inline-block px-3 py-1.5 rounded-full text-xs font-black bg-indigo-500/20 border border-indigo-500/30 text-indigo-300">
+                Arena #{user.arenaLeaderboardRank}
+              </div>
+            )}
           </div>
 
           <div className="mt-4 space-y-2">
