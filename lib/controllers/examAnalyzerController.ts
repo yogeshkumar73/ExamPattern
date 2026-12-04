@@ -1,13 +1,11 @@
 import { type NextRequest, NextResponse } from "next/server";
 import {
   analyzeExamPatternWithTransformer,
-  parseSoapExamRequest,
   type ExamPaperInput,
-  type ExamPatternResult,
-  type TokenOptimizationStats
+  type ExamPatternResult
 } from "@/lib/services/examPatternTransformer";
 
-const BATTLE_SERVICE_URL = process.env.BATTLE_SERVICE_URL || "http://localhost:8001";
+const BATTLE_SERVICE_URL = process.env.BATTLE_SERVICE_URL || "http://127.0.0.1:8001";
 const PYTHON_CIRCUIT_COOLDOWN_MS = 90 * 1000;
 const MAX_SYLLABUS_CHARS = 180_000;
 const MAX_PAPER_CHARS = 120_000;
@@ -27,123 +25,6 @@ interface NormalizedExamRequest {
   outputTypes: string[];
   requirements: string;
   hybridMode: boolean;
-  isXmlRequest: boolean;
-  wantsXmlResponse: boolean;
-}
-
-function escapeXml(unsafe: string): string {
-  if (!unsafe) return "";
-  return String(unsafe)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
-}
-
-function buildSoapFaultXml(code: "Client" | "Server", message: string): string {
-  return `<?xml version="1.0" encoding="utf-8"?>
-<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">
-  <soapenv:Body>
-    <soapenv:Fault>
-      <faultcode>${code}</faultcode>
-      <faultstring>${escapeXml(message)}</faultstring>
-    </soapenv:Fault>
-  </soapenv:Body>
-</soapenv:Envelope>`;
-}
-
-function buildSoapResponseXml(data: {
-  status: string;
-  topics: any[];
-  patterns: any[];
-  predictedQuestions: any;
-  tokenOptimization?: TokenOptimizationStats;
-  engine: string;
-  executionTimeMs: number;
-}): string {
-  const topicsXml = (data.topics || []).map((t) => `
-      <aura:Topic>
-        <aura:Name>${escapeXml(t.name)}</aura:Name>
-        <aura:Unit>${escapeXml(t.unit || "Core")}</aura:Unit>
-        <aura:Frequency>${Number(t.frequency) || 0}</aura:Frequency>
-        <aura:Importance>${Number(t.importance) || 0}</aura:Importance>
-        <aura:PriorityScore>${Number(t.priorityScore ?? t.probabilityMatch) || 0}</aura:PriorityScore>
-        <aura:ProbabilityMatch>${Number(t.probabilityMatch) || 0}</aura:ProbabilityMatch>
-        <aura:TotalMarks>${Number(t.totalMarks) || 0}</aura:TotalMarks>
-        <aura:RecentTrend>${Number(t.recentTrend) || 0}</aura:RecentTrend>
-        <aura:ScoreExplanation>${(t.scoreExplanation || []).map((e: string) => `<aura:Explanation>${escapeXml(e)}</aura:Explanation>`).join("")}</aura:ScoreExplanation>
-      </aura:Topic>`).join("");
-
-  const patternsXml = (data.patterns || []).map((p) => `
-      <aura:Pattern>
-        <aura:Title>${escapeXml(p.pattern)}</aura:Title>
-        <aura:Description>${escapeXml(p.description)}</aura:Description>
-      </aura:Pattern>`).join("");
-
-  const mcqsXml = (data.predictedQuestions?.mcq || []).map((q: any) => `
-        <aura:MCQuestion>
-          <aura:Question>${escapeXml(q.question)}</aura:Question>
-          <aura:Options>${(q.options || []).map((opt: string) => `<aura:Option>${escapeXml(opt)}</aura:Option>`).join("")}</aura:Options>
-          <aura:CorrectAnswer>${escapeXml(q.correctAnswer)}</aura:CorrectAnswer>
-          <aura:Explanation>${escapeXml(q.explanation || "")}</aura:Explanation>
-          <aura:Difficulty>${escapeXml(q.difficulty || "Standard")}</aura:Difficulty>
-          <aura:Topic>${escapeXml(q.topic || "")}</aura:Topic>
-          <aura:Disclaimer>${escapeXml(q.disclaimer || "")}</aura:Disclaimer>
-        </aura:MCQuestion>`).join("");
-
-  const writtenXml = (data.predictedQuestions?.written || []).map((w: any) => `
-        <aura:WrittenQuestion>
-          <aura:Question>${escapeXml(w.question)}</aura:Question>
-          <aura:Marks>${Number(w.marks) || 10}</aura:Marks>
-          <aura:Difficulty>${escapeXml(w.difficulty || "Standard")}</aura:Difficulty>
-          <aura:Topic>${escapeXml(w.topic || "")}</aura:Topic>
-          <aura:ModelAnswer>${escapeXml(w.modelAnswer || "")}</aura:ModelAnswer>
-          <aura:Disclaimer>${escapeXml(w.disclaimer || "")}</aura:Disclaimer>
-        </aura:WrittenQuestion>`).join("");
-
-  const tok = data.tokenOptimization;
-
-  return `<?xml version="1.0" encoding="utf-8"?>
-<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:aura="http://aura.study.ai/schema/exam-v1">
-  <soapenv:Header>
-    <aura:ProtocolTelemetry>
-      <aura:Transport>HTTP/2_FULL_DUPLEX</aura:Transport>
-      <aura:Format>SOAP_1_2_FAST_RPC</aura:Format>
-      <aura:Engine>${escapeXml(data.engine)}</aura:Engine>
-      <aura:ExecutionTimeMs>${data.executionTimeMs}</aura:ExecutionTimeMs>
-      <aura:WebhookStatus>CONNECTED</aura:WebhookStatus>
-    </aura:ProtocolTelemetry>
-    ${tok ? `<aura:TokenOptimization>
-      <aura:TransformerModel>${escapeXml(tok.transformerModel)}</aura:TransformerModel>
-      <aura:Compressor>${escapeXml(tok.compressor)}</aura:Compressor>
-      <aura:EstimatedRawTokens>${tok.estimatedRawTokens}</aura:EstimatedRawTokens>
-      <aura:EstimatedCompressedTokens>${tok.estimatedCompressedTokens}</aura:EstimatedCompressedTokens>
-      <aura:TokensSaved>${tok.tokensSaved}</aura:TokensSaved>
-      <aura:SavingsPct>${tok.savingsPct}</aura:SavingsPct>
-    </aura:TokenOptimization>` : ""}
-  </soapenv:Header>
-  <soapenv:Body>
-    <aura:AnalyzePaperResponse>
-      <aura:Status>${escapeXml(data.status)}</aura:Status>
-      <aura:TopicsCount>${(data.topics || []).length}</aura:TopicsCount>
-      <aura:Topics>
-        ${topicsXml}
-      </aura:Topics>
-      <aura:Patterns>
-        ${patternsXml}
-      </aura:Patterns>
-      <aura:PredictedQuestions>
-        <aura:MCQSuite>
-          ${mcqsXml}
-        </aura:MCQSuite>
-        <aura:WrittenSuite>
-          ${writtenXml}
-        </aura:WrittenSuite>
-      </aura:PredictedQuestions>
-    </aura:AnalyzePaperResponse>
-  </soapenv:Body>
-</soapenv:Envelope>`;
 }
 
 function sanitizePapers(rawPapers: any[]): ExamPaperInput[] {
@@ -160,39 +41,6 @@ function sanitizePapers(rawPapers: any[]): ExamPaperInput[] {
 }
 
 async function parseExamRequestPayload(req: NextRequest): Promise<NormalizedExamRequest> {
-  const contentType = (req.headers.get("content-type") || "").toLowerCase();
-  const acceptHeader = (req.headers.get("accept") || "").toLowerCase();
-  const isXmlRequest = contentType.includes("xml") || contentType.includes("soap");
-  const wantsXmlResponse =
-    acceptHeader.includes("xml") || (!acceptHeader.includes("json") && isXmlRequest);
-
-  if (isXmlRequest) {
-    let xmlRaw = "";
-    try {
-      xmlRaw = await req.text();
-    } catch {
-      throw new Error("Unable to read SOAP XML request body.");
-    }
-    const parsed = parseSoapExamRequest(xmlRaw);
-    return {
-      syllabusText: String(parsed.syllabusText || "").slice(0, MAX_SYLLABUS_CHARS),
-      sampleText: String(parsed.sampleText || "").slice(0, MAX_PAPER_CHARS),
-      papers: sanitizePapers(parsed.papers),
-      webhookUrl: String(parsed.webhookUrl || "").trim(),
-      difficulty: parsed.difficulty || "Standard",
-      questionCount: Math.min(20, Math.max(1, Number(parsed.questionCount) || 6)),
-      paperFormat: parsed.paperFormat || "Academic Standard",
-      targetYear: Number.isFinite(Number(parsed.targetYear)) ? Number(parsed.targetYear) : 2026,
-      outputTypes: Array.isArray(parsed.outputTypes) && parsed.outputTypes.length > 0
-        ? parsed.outputTypes
-        : ["mcq", "written"],
-      requirements: String(parsed.requirements || "").slice(0, 1000),
-      hybridMode: parsed.hybridMode !== false,
-      isXmlRequest,
-      wantsXmlResponse
-    };
-  }
-
   let jsonBody: any;
   try {
     jsonBody = await req.json();
@@ -201,14 +49,14 @@ async function parseExamRequestPayload(req: NextRequest): Promise<NormalizedExam
   }
 
   const opts = jsonBody?.options || {};
-  const rawOutputTypes = opts.outputTypes || jsonBody?.outputTypes;
+  const rawOutputTypes = opts.outputTypes || jsonBody?.outputTypes || opts.formats || jsonBody?.formats;
   const outputTypes = Array.isArray(rawOutputTypes) && rawOutputTypes.length > 0
     ? rawOutputTypes.map((v: any) => String(v).toLowerCase()).filter((v: string) => v === "mcq" || v === "written")
     : ["mcq", "written"];
 
   return {
     syllabusText: String(jsonBody?.text || jsonBody?.syllabusText || "").slice(0, MAX_SYLLABUS_CHARS),
-    sampleText: String(jsonBody?.sampleText || "").slice(0, MAX_PAPER_CHARS),
+    sampleText: String(jsonBody?.sampleText || jsonBody?.samplePaperText || "").slice(0, MAX_PAPER_CHARS),
     papers: sanitizePapers(jsonBody?.papers || []),
     webhookUrl: String(jsonBody?.webhookUrl || "").trim(),
     difficulty: String(opts.difficulty || jsonBody?.difficulty || "Standard"),
@@ -219,9 +67,7 @@ async function parseExamRequestPayload(req: NextRequest): Promise<NormalizedExam
       : 2026,
     outputTypes: outputTypes.length > 0 ? outputTypes : ["mcq", "written"],
     requirements: String(opts.requirements || jsonBody?.requirements || "").slice(0, 1000),
-    hybridMode: (opts.hybridMode ?? jsonBody?.hybridMode) !== false,
-    isXmlRequest,
-    wantsXmlResponse
+    hybridMode: (opts.hybridMode ?? jsonBody?.hybridMode) !== false
   };
 }
 
@@ -250,7 +96,7 @@ async function tryPythonFastApiEngine(parsed: NormalizedExamRequest): Promise<an
         ownerId: "student-active"
       }),
       cache: "no-store",
-      signal: AbortSignal.timeout(1800)
+      signal: AbortSignal.timeout(4500)
     });
 
     if (!pyResponse.ok) {
@@ -295,7 +141,7 @@ function dispatchWebhookNotification(origin: string, webhookUrl: string, payload
       headers: {
         "Content-Type": "application/json",
         "User-Agent": "AuraStudy-ExamAnalyzer-Webhook/1.0",
-        "X-Protocol": "HTTP/2-Webhook-Callback"
+        "X-Protocol": "FastAPI-HTTP2-Webhook"
       },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(3000)
@@ -340,120 +186,9 @@ async function runSafeTransformerPipeline(parsed: NormalizedExamRequest): Promis
 }
 
 /**
- * Controller for `/api/soap/exam-analyzer` (SOAP XML + HTTP/2 Hybrid).
+ * Controller for `/api/analyze-paper` (Python FastAPI engine with TF-IDF + Transformer fallback).
  */
-export async function handleSoapExamAnalysis(req: NextRequest): Promise<NextResponse> {
-  const startTime = Date.now();
-  let wantsXml = false;
-
-  try {
-    let parsed: NormalizedExamRequest;
-    try {
-      parsed = await parseExamRequestPayload(req);
-      wantsXml = parsed.wantsXmlResponse;
-    } catch (parseErr: any) {
-      const msg = parseErr?.message || "Invalid SOAP request payload.";
-      return new NextResponse(buildSoapFaultXml("Client", msg), {
-        status: 400,
-        headers: { "Content-Type": "text/xml; charset=utf-8" }
-      });
-    }
-
-    if (!parsed.syllabusText || !parsed.syllabusText.trim()) {
-      return new NextResponse(
-        buildSoapFaultXml("Client", "Syllabus text is required for SOAP exam analysis."),
-        { status: 400, headers: { "Content-Type": "text/xml; charset=utf-8" } }
-      );
-    }
-
-    const analysis = await runSafeTransformerPipeline(parsed);
-    const executionTimeMs = Date.now() - startTime;
-
-    emitSocketTelemetry("analysis_progress", {
-      type: "soap_http2_analysis_complete",
-      topicCount: analysis.topics.length,
-      tokensSaved: analysis.tokenOptimization.tokensSaved,
-      savingsPct: analysis.tokenOptimization.savingsPct,
-      transformerModel: analysis.tokenOptimization.transformerModel,
-      executionTimeMs
-    });
-
-    dispatchWebhookNotification(req.nextUrl.origin, parsed.webhookUrl, {
-      event: "analysis.completed",
-      engine: analysis.engine,
-      transformerModel: analysis.tokenOptimization.transformerModel,
-      tokensSaved: analysis.tokenOptimization.tokensSaved,
-      savingsPct: analysis.tokenOptimization.savingsPct,
-      topicsCount: analysis.topics.length,
-      predictedMcqs: analysis.predictedQuestions.mcq.length,
-      predictedWritten: analysis.predictedQuestions.written.length,
-      executionTimeMs
-    });
-
-    if (wantsXml) {
-      const soapXml = buildSoapResponseXml({
-        status: "SUCCESS",
-        topics: analysis.topics,
-        patterns: analysis.patterns,
-        predictedQuestions: analysis.predictedQuestions,
-        tokenOptimization: analysis.tokenOptimization,
-        engine: analysis.engine,
-        executionTimeMs
-      });
-
-      return new NextResponse(soapXml, {
-        status: 200,
-        headers: {
-          "Content-Type": "application/soap+xml; charset=utf-8",
-          "X-Protocol": "SOAP-1.2-HTTP2",
-          "X-Transmission-Latency-Ms": String(executionTimeMs),
-          "X-Aura-Engine": analysis.engine,
-          "X-Tokens-Saved-Pct": String(analysis.tokenOptimization.savingsPct)
-        }
-      });
-    }
-
-    return NextResponse.json(
-      {
-        extractedText: parsed.syllabusText.substring(0, 500) + (parsed.syllabusText.length > 500 ? "..." : ""),
-        sampleText: analysis.sampleText,
-        topics: analysis.topics,
-        patterns: analysis.patterns,
-        predictedQuestions: analysis.predictedQuestions,
-        report: analysis.report,
-        tokenOptimization: analysis.tokenOptimization,
-        engine: analysis.engine,
-        executionTimeMs,
-        protocol: "SOAP/HTTP2 + Transformer"
-      },
-      {
-        headers: {
-          "X-Protocol": "SOAP-1.2-HTTP2",
-          "X-Transmission-Latency-Ms": String(executionTimeMs),
-          "X-Aura-Engine": analysis.engine,
-          "X-Tokens-Saved-Pct": String(analysis.tokenOptimization.savingsPct)
-        }
-      }
-    );
-  } catch (err: any) {
-    console.error("[SOAP-CONTROLLER] Unhandled exception isolated:", err);
-    if (wantsXml) {
-      return new NextResponse(
-        buildSoapFaultXml("Server", err?.message || "Failed to process SOAP analysis request."),
-        { status: 500, headers: { "Content-Type": "text/xml; charset=utf-8" } }
-      );
-    }
-    return NextResponse.json(
-      { error: err?.message || "Failed to process SOAP analysis request." },
-      { status: 500 }
-    );
-  }
-}
-
-/**
- * Controller for `/api/analyze-paper` (Python FastAPI with TF-IDF + Transformer fallback).
- */
-export async function handleRestExamAnalysis(req: NextRequest): Promise<NextResponse> {
+export async function handleFastApiExamAnalysis(req: NextRequest): Promise<NextResponse> {
   const startTime = Date.now();
 
   try {
@@ -474,7 +209,7 @@ export async function handleRestExamAnalysis(req: NextRequest): Promise<NextResp
       );
     }
 
-    // 1. Optional high-throughput Python FastAPI Pattern Engine (circuit-breaker protected)
+    // 1. Primary high-throughput Python FastAPI Pattern Engine (circuit-breaker protected)
     const pyData = await tryPythonFastApiEngine(parsed);
     if (pyData) {
       const executionTimeMs = Date.now() - startTime;
@@ -482,6 +217,15 @@ export async function handleRestExamAnalysis(req: NextRequest): Promise<NextResp
         type: "analysis.completed",
         engine: "fastapi-pandas-numpy",
         topicsCount: pyData.topics.length,
+        executionTimeMs
+      });
+
+      dispatchWebhookNotification(req.nextUrl.origin, parsed.webhookUrl, {
+        event: "analysis.completed",
+        engine: "fastapi-pandas-numpy",
+        topicsCount: pyData.topics.length,
+        predictedMcqs: pyData.predictedQuestions?.mcq?.length || 0,
+        predictedWritten: pyData.predictedQuestions?.written?.length || 0,
         executionTimeMs
       });
 
@@ -493,19 +237,20 @@ export async function handleRestExamAnalysis(req: NextRequest): Promise<NextResp
           predictedQuestions: pyData.predictedQuestions,
           report: pyData.report,
           engine: "fastapi-pandas-numpy",
-          protocol: "HTTP/2_WEBHOOK_ACTIVE",
+          protocol: "FastAPI / HTTP/2",
           executionTimeMs
         },
         {
           headers: {
-            "X-Protocol": "HTTP/2-SOAP-FastStream",
-            "X-Transmission-Latency-Ms": String(executionTimeMs)
+            "X-Protocol": "FastAPI-HTTP2",
+            "X-Transmission-Latency-Ms": String(executionTimeMs),
+            "X-Aura-Engine": "fastapi-pandas-numpy"
           }
         }
       );
     }
 
-    // 2. Local TF-IDF Compressed Extractive + Transformer Synthesis
+    // 2. Local TF-IDF Compressed Extractive + Transformer Synthesis fallback
     const analysis = await runSafeTransformerPipeline(parsed);
     const executionTimeMs = Date.now() - startTime;
 
@@ -518,6 +263,18 @@ export async function handleRestExamAnalysis(req: NextRequest): Promise<NextResp
       executionTimeMs
     });
 
+    dispatchWebhookNotification(req.nextUrl.origin, parsed.webhookUrl, {
+      event: "analysis.completed",
+      engine: analysis.engine,
+      transformerModel: analysis.tokenOptimization.transformerModel,
+      tokensSaved: analysis.tokenOptimization.tokensSaved,
+      savingsPct: analysis.tokenOptimization.savingsPct,
+      topicsCount: analysis.topics.length,
+      predictedMcqs: analysis.predictedQuestions.mcq.length,
+      predictedWritten: analysis.predictedQuestions.written.length,
+      executionTimeMs
+    });
+
     return NextResponse.json(
       {
         extractedText: parsed.syllabusText.substring(0, 500) + (parsed.syllabusText.length > 500 ? "..." : ""),
@@ -527,13 +284,14 @@ export async function handleRestExamAnalysis(req: NextRequest): Promise<NextResp
         report: analysis.report,
         tokenOptimization: analysis.tokenOptimization,
         engine: analysis.engine,
-        protocol: "HTTP/2_TRANSFORMER_ACTIVE",
+        protocol: "FastAPI Bridge + Transformer",
         executionTimeMs
       },
       {
         headers: {
-          "X-Protocol": "HTTP/2-SOAP-FastStream",
+          "X-Protocol": "FastAPI-Bridge-HTTP2",
           "X-Transmission-Latency-Ms": String(executionTimeMs),
+          "X-Aura-Engine": analysis.engine,
           "X-Tokens-Saved-Pct": String(analysis.tokenOptimization.savingsPct)
         }
       }
@@ -546,3 +304,5 @@ export async function handleRestExamAnalysis(req: NextRequest): Promise<NextResp
     );
   }
 }
+
+export const handleRestExamAnalysis = handleFastApiExamAnalysis;

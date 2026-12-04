@@ -3,6 +3,8 @@ const { createServer } = require('http');
 const { parse } = require('url');
 const next = require('next');
 const { Server } = require('socket.io');
+const { startVoiceGrpcServer } = require('./server/voice-grpc-server');
+const { initArena3DService } = require('./server/arena-3d-service');
 
 const dev = process.env.NODE_ENV !== 'production';
 const hostname = process.env.HOST || "0.0.0.0";
@@ -14,10 +16,14 @@ const handle = app.getRequestHandler();
 // In-memory battle rooms and matchmaking queues
 const matchmakingQueues = {}; // { mode_difficulty: [{ socketId, userId, name, avatar }] }
 const battleRooms = {};       // { roomId: { players, scores, status, questions, currentQ } }
-const voiceRooms = {};        // { roomId: [socketId] }
 const chatRooms = {};         // { roomId: [{ socketId, userId, name }] }
 
 app.prepare().then(() => {
+  // Start gRPC Voice Connect server alongside HTTP/Socket.IO
+  startVoiceGrpcServer().catch((err) => {
+    console.warn('[Voice gRPC] Server startup warning:', err?.message || err);
+  });
+
   const httpServer = createServer((req, res) => {
     const parsedUrl = parse(req.url, true);
     handle(req, res, parsedUrl);
@@ -35,19 +41,8 @@ app.prepare().then(() => {
   // Expose io globally for API routes
   global.io = io;
 
-  // Dynamic custom voice rooms registry
-  const customVoiceRooms = {};
-
-  // Helper to calculate voice room active user counts
-  const getVoiceRoomCounts = () => {
-    const counts = {};
-    Object.keys(voiceRooms).forEach((rId) => {
-      if (voiceRooms[rId]) {
-        counts[rId] = Object.keys(voiceRooms[rId]).length;
-      }
-    });
-    return counts;
-  };
+  // Initialize isolated 3D Multiplayer Battle Arena namespace (/arena-3d)
+  initArena3DService(io);
 
   // Nightly 1:00 AM automatic restore & chat purge (12h TTL)
   let lastPurgeDate = '';
@@ -63,10 +58,6 @@ app.prepare().then(() => {
 
   io.on('connection', (socket) => {
     console.log(`[Arena] Client connected: ${socket.id}`);
-
-    // Immediately push channel counts and custom channels to newly connected client
-    socket.emit("voice-room-counts", getVoiceRoomCounts());
-    socket.emit("custom-voice-rooms-updated", Object.values(customVoiceRooms));
 
     // ---- JOIN ARENA LOBBY ----
     socket.on('join-lobby', ({ userId, name, avatar }) => {
@@ -253,254 +244,31 @@ app.prepare().then(() => {
       }
     });
 
-    // ---- VOICE ROOM (WebRTC Signaling) ----
-    // =======================
-// VOICE ROOM (WebRTC Signaling)
-// =======================
+    // -----------------------
+    // DISCONNECT
+    // -----------------------
+    socket.on("disconnect", () => {
+      console.log(
+        `[Arena] Client disconnected: ${socket.id} (${socket.data.name || "Unknown"})`
+      );
 
-socket.on("join-voice-room", ({ roomId, userId, name, avatar, rank }) => {
-  if (!roomId || !userId) {
-    return socket.emit("voice-error", {
-      message: "roomId and userId are required.",
-    });
-  }
-
-  socket.join(`voice-${roomId}`);
-
-  if (!voiceRooms[roomId]) {
-    voiceRooms[roomId] = {};
-  }
-
-  // Remove duplicate sessions for same user
-  Object.keys(voiceRooms[roomId]).forEach((socketId) => {
-    if (
-      voiceRooms[roomId][socketId].userId === userId &&
-      socketId !== socket.id
-    ) {
-      delete voiceRooms[roomId][socketId];
-    }
-  });
-
-  const userName = name || socket.data?.name || "Student";
-  const userAvatar = avatar || socket.data?.avatar || "";
-  const userRank = rank || socket.data?.rank || "Unranked";
-
-  // Save user info
-  voiceRooms[roomId][socket.id] = {
-    socketId: socket.id,
-    userId,
-    name: userName,
-    avatar: userAvatar,
-    rank: userRank,
-    isMuted: false,
-    joinedAt: Date.now(),
-  };
-
-  // Send acknowledgement to joined client
-  socket.emit("voice-joined", {
-    roomId,
-    socketId: socket.id,
-  });
-
-  // Send already connected users
-  const existingUsers = Object.values(voiceRooms[roomId])
-    .filter((u) => u.socketId !== socket.id)
-    .map((u) => ({
-      socketId: u.socketId,
-      userId: u.userId,
-      name: u.name,
-      avatar: u.avatar,
-      rank: u.rank,
-      isMuted: Boolean(u.isMuted),
-    }));
-
-  socket.emit("existing-users", existingUsers);
-
-  // Notify everyone else
-  socket.to(`voice-${roomId}`).emit("user-joined", {
-    socketId: socket.id,
-    userId,
-    name: userName,
-    avatar: userAvatar,
-    rank: userRank,
-    isMuted: false,
-  });
-
-  // Ask existing users to create offers to the newly joined peer
-  existingUsers.forEach((user) => {
-    io.to(user.socketId).emit("create-offer", socket.id);
-  });
-
-  // Broadcast updated channel counts
-  io.emit("voice-room-counts", getVoiceRoomCounts());
-
-  console.log(
-    `[Voice] ${userName} (${userId} - ${socket.id}) joined ${roomId} | Active in room: ${Object.keys(
-      voiceRooms[roomId]
-    ).length}`
-  );
-});
-
-// -----------------------
-// Custom voice rooms
-// -----------------------
-socket.on("create-custom-voice-room", (roomData) => {
-  if (!roomData?.id || !roomData?.name) return;
-  customVoiceRooms[roomData.id] = {
-    id: roomData.id,
-    name: roomData.name,
-    desc: roomData.desc || "Custom study voice room",
-    emoji: roomData.emoji || "🎙️",
-    createdBy: socket.data?.name || "Student",
-    createdAt: Date.now(),
-  };
-  io.emit("custom-voice-rooms-updated", Object.values(customVoiceRooms));
-  console.log(`[Voice] Custom room created: ${roomData.name} (${roomData.id})`);
-});
-
-socket.on("get-custom-voice-rooms", () => {
-  socket.emit("custom-voice-rooms-updated", Object.values(customVoiceRooms));
-});
-
-socket.on("get-voice-room-counts", () => {
-  socket.emit("voice-room-counts", getVoiceRoomCounts());
-});
-
-// -----------------------
-// Speaking status relay
-// -----------------------
-socket.on("speaking-status", ({ roomId, isSpeaking, level }) => {
-  const targetRoom = roomId || Object.keys(voiceRooms).find((r) => voiceRooms[r]?.[socket.id]);
-  if (targetRoom) {
-    socket.to(`voice-${targetRoom}`).emit("peer-speaking", {
-      socketId: socket.id,
-      isSpeaking,
-      level,
-    });
-  }
-});
-
-// -----------------------
-// OFFER
-// -----------------------
-
-socket.on("offer", ({ targetId, offer }) => {
-  if (!targetId || !offer) return;
-  io.to(targetId).emit("offer", socket.id, offer);
-});
-
-// -----------------------
-// ANSWER
-// -----------------------
-
-socket.on("answer", ({ targetId, answer }) => {
-  if (!targetId || !answer) return;
-  io.to(targetId).emit("answer", socket.id, answer);
-});
-
-// -----------------------
-// ICE Candidate
-// -----------------------
-
-socket.on("candidate", ({ targetId, candidate }) => {
-  if (!targetId || !candidate) return;
-  io.to(targetId).emit("candidate", socket.id, candidate);
-});
-
-// -----------------------
-// Mute state relay
-// -----------------------
-socket.on("mute-status", ({ isMuted }) => {
-  // Find which room this socket is in
-  Object.keys(voiceRooms).forEach((roomId) => {
-    if (voiceRooms[roomId]?.[socket.id]) {
-      voiceRooms[roomId][socket.id].isMuted = isMuted;
-      socket.to(`voice-${roomId}`).emit("peer-mute-status", {
-        socketId: socket.id,
-        isMuted,
+      // Remove from matchmaking
+      Object.keys(matchmakingQueues).forEach((key) => {
+        matchmakingQueues[key] = matchmakingQueues[key].filter(
+          (p) => p.socketId !== socket.id
+        );
       });
-    }
-  });
-});
 
-// -----------------------
-// Voice Latency check
-// -----------------------
-socket.on("voice-ping", (sentAt) => {
-  socket.emit("voice-pong", sentAt);
-});
+      // Update lobby count
+      setTimeout(() => {
+        const onlineCount =
+          io.sockets.adapter.rooms.get("arena-lobby")?.size || 0;
 
-// -----------------------
-// LEAVE ROOM
-// -----------------------
-
-socket.on("leave-voice-room", ({ roomId, userId }) => {
-  if (!roomId) return;
-
-  socket.leave(`voice-${roomId}`);
-
-  if (voiceRooms[roomId]) {
-    delete voiceRooms[roomId][socket.id];
-    socket.to(`voice-${roomId}`).emit("user-left", socket.id);
-    if (Object.keys(voiceRooms[roomId]).length === 0) {
-      delete voiceRooms[roomId];
-    }
-  }
-
-  // Broadcast updated channel counts
-  io.emit("voice-room-counts", getVoiceRoomCounts());
-
-  console.log(`[Voice] ${userId} (${socket.id}) left ${roomId}`);
-});
-
-// -----------------------
-// DISCONNECT
-// -----------------------
-
-socket.on("disconnect", () => {
-  console.log(
-    `[Arena] Client disconnected: ${socket.id} (${socket.data.name || "Unknown"})`
-  );
-
-  // Remove from matchmaking
-  Object.keys(matchmakingQueues).forEach((key) => {
-    matchmakingQueues[key] = matchmakingQueues[key].filter(
-      (p) => p.socketId !== socket.id
-    );
-  });
-
-  // Remove from voice rooms
-  let voiceLeft = false;
-  Object.keys(voiceRooms).forEach((roomId) => {
-    if (!voiceRooms[roomId]?.[socket.id]) return;
-
-    delete voiceRooms[roomId][socket.id];
-    socket.to(`voice-${roomId}`).emit("user-left", socket.id);
-    voiceLeft = true;
-
-    console.log(
-      `[Voice] ${socket.id} disconnected from ${roomId}`
-    );
-
-    if (Object.keys(voiceRooms[roomId]).length === 0) {
-      delete voiceRooms[roomId];
-    }
-  });
-
-  if (voiceLeft) {
-    io.emit("voice-room-counts", getVoiceRoomCounts());
-  }
-
-  // Update lobby count
-  setTimeout(() => {
-    const onlineCount =
-      io.sockets.adapter.rooms.get("arena-lobby")?.size || 0;
-
-    io.to("arena-lobby").emit("lobby-update", {
-      onlineCount,
+        io.to("arena-lobby").emit("lobby-update", {
+          onlineCount,
+        });
+      }, 500);
     });
-  }, 500);
-});
 
   });
 

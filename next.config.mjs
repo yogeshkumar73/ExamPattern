@@ -16,6 +16,8 @@ const nextConfig = {
     '@langchain/core',
     '@langchain/openai',
     'socket.io',
+    '@grpc/grpc-js',
+    '@grpc/proto-loader',
   ],
 }
 

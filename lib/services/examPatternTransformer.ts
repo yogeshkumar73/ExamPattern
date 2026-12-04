@@ -2,11 +2,10 @@
  * Exam Pattern Transformer & Token Compression Engine
  * ---------------------------------------------------
  * Combines:
- * 1. XML-safe SOAP payload parsing (`parseSoapExamRequest`, `unescapeXml`)
- * 2. Extractive Syllabus & Past-Paper segmentation
- * 3. In-process TF-IDF + Cosine Similarity topic-to-question mapping
- * 4. Section-9 multi-factor statistical scoring & priority ranking
- * 5. Token-saving Top-K Extractive Compression before invoking a local
+ * 1. Extractive Syllabus & Past-Paper segmentation
+ * 2. In-process TF-IDF + Cosine Similarity topic-to-question mapping
+ * 3. Section-9 multi-factor statistical scoring & priority ranking
+ * 4. Token-saving Top-K Extractive Compression before invoking a local
  *    Transformer LLM (Ollama `qwen3:4b`) or optional compact Gemini fallback.
  */
 
@@ -180,119 +179,6 @@ const STOP_WORDS = new Set([
   "can", "may", "also", "such", "than", "then", "only", "both", "each", "all",
   "any", "not", "but", "its", "per", "via", "etc"
 ]);
-
-export function unescapeXml(value: string): string {
-  if (!value) return "";
-  return String(value)
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;|&#39;/g, "'")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
-      const code = parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCharCode(code) : "";
-    })
-    .replace(/&#(\d+);/g, (_, dec) => {
-      const code = parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCharCode(code) : "";
-    })
-    .replace(/&amp;/g, "&");
-}
-
-function getTagValue(xml: string, tag: string): string {
-  const regex = new RegExp(
-    `<(?:[a-zA-Z0-9_]+:)?${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:[a-zA-Z0-9_]+:)?${tag}>`,
-    "i"
-  );
-  const match = xml.match(regex);
-  return match ? unescapeXml(match[1]).trim() : "";
-}
-
-export function parseSoapExamRequest(xmlString: string) {
-  try {
-    if (!xmlString || typeof xmlString !== "string") {
-      throw new Error("Invalid SOAP XML payload");
-    }
-    const syllabusText = getTagValue(xmlString, "SyllabusText") || getTagValue(xmlString, "text");
-    const sampleText = getTagValue(xmlString, "SampleText") || getTagValue(xmlString, "sampleText");
-    const webhookUrl = getTagValue(xmlString, "WebhookUrl") || getTagValue(xmlString, "webhook");
-    const difficulty = getTagValue(xmlString, "Difficulty") || getTagValue(xmlString, "difficulty") || "Standard";
-    const rawCount = parseInt(getTagValue(xmlString, "QuestionCount") || getTagValue(xmlString, "questionCount") || "6", 10);
-    const questionCount = Number.isFinite(rawCount) ? Math.min(20, Math.max(1, rawCount)) : 6;
-    const paperFormat = getTagValue(xmlString, "PaperFormat") || getTagValue(xmlString, "paperFormat") || "Academic Standard";
-    const rawTargetYear = parseInt(getTagValue(xmlString, "TargetYear") || getTagValue(xmlString, "targetYear") || "2026", 10);
-    const targetYear = Number.isFinite(rawTargetYear) ? rawTargetYear : 2026;
-    const requirements = getTagValue(xmlString, "Requirements") || getTagValue(xmlString, "requirements") || "";
-    const hybridModeRaw = getTagValue(xmlString, "HybridMode") || getTagValue(xmlString, "hybridMode");
-    const hybridMode = hybridModeRaw ? hybridModeRaw.toLowerCase() !== "false" : true;
-
-    const outputTypesRaw = getTagValue(xmlString, "OutputTypes") || getTagValue(xmlString, "outputTypes");
-    const parsedOutputTypes = outputTypesRaw
-      .split(/[\s,;]+/)
-      .map((v) => v.trim().toLowerCase())
-      .filter((v) => v === "mcq" || v === "written");
-    const outputTypes = parsedOutputTypes.length > 0 ? Array.from(new Set(parsedOutputTypes)) : ["mcq", "written"];
-
-    // Match full <Paper ...>...</Paper> elements so opening attributes (name, year) are captured cleanly
-    const paperElementRegex = /<(?:[a-zA-Z0-9_]+:)?Paper([^>]*)>([\s\S]*?)<\/(?:[a-zA-Z0-9_]+:)?Paper>/gi;
-    const papers: ExamPaperInput[] = [];
-    let match: RegExpExecArray | null;
-    let idx = 0;
-
-    while ((match = paperElementRegex.exec(xmlString)) !== null && idx < 25) {
-      idx += 1;
-      const attrs = match[1] || "";
-      const innerRaw = match[2] || "";
-      const nameMatch = attrs.match(/name=["']([^"']*)["']/i);
-      const yearMatch = attrs.match(/year=["']([^"']*)["']/i);
-      const innerTagText =
-        getTagValue(innerRaw, "Text") ||
-        getTagValue(innerRaw, "Content") ||
-        innerRaw.replace(/<[^>]+>/g, " ");
-      const cleanText = unescapeXml(innerTagText).replace(/\s+\n/g, "\n").trim();
-      const parsedYear = yearMatch ? parseInt(unescapeXml(yearMatch[1]), 10) : 2025;
-
-      if (cleanText.length > 0) {
-        papers.push({
-          id: `p_soap_${idx}`,
-          name: nameMatch ? unescapeXml(nameMatch[1]) : `Historical Paper ${idx}`,
-          academicYear: Number.isFinite(parsedYear) ? parsedYear : 2025,
-          text: cleanText
-        });
-      }
-    }
-
-    return {
-      syllabusText,
-      sampleText,
-      papers,
-      webhookUrl,
-      difficulty,
-      questionCount,
-      paperFormat,
-      targetYear,
-      outputTypes,
-      requirements,
-      hybridMode
-    };
-  } catch (err) {
-    console.warn("[EXAM-TRANSFORMER] SOAP parse warning:", err);
-    return {
-      syllabusText: "",
-      sampleText: "",
-      papers: [],
-      webhookUrl: "",
-      difficulty: "Standard",
-      questionCount: 6,
-      paperFormat: "Academic Standard",
-      targetYear: 2026,
-      outputTypes: ["mcq", "written"],
-      requirements: "",
-      hybridMode: true
-    };
-  }
-}
 
 function tokenize(text: string): string[] {
   const unigrams = (text || "")
@@ -1336,7 +1222,7 @@ export async function analyzeExamPatternWithTransformer(input: ExamPatternInput)
   );
 
   const topNames = enrichedTopics.slice(0, 3).map((t) => `${t.name} (${t.priorityScore}%)`).join(", ");
-  const engine = transformerUsed ? "soap-tfidf-transformer" : "soap-tfidf-extractive";
+  const engine = transformerUsed ? "fastapi-tfidf-transformer" : "fastapi-tfidf-extractive";
 
   const finalResult: ExamPatternResult = {
     extractedText: syllabusText,

@@ -1,9 +1,9 @@
 import { type NextRequest, NextResponse } from "next/server";
-import { handleRestExamAnalysis } from "@/lib/controllers/examAnalyzerController";
+import { handleFastApiExamAnalysis } from "@/lib/controllers/examAnalyzerController";
 
 export async function POST(request: NextRequest) {
   try {
-    return await handleRestExamAnalysis(request);
+    return await handleFastApiExamAnalysis(request);
   } catch (err: any) {
     console.error("[ANALYZE-PAPER] Route boundary exception:", err);
     return NextResponse.json(

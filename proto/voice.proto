@@ -1,0 +1,146 @@
+syntax = "proto3";
+
+package aura.voice;
+
+service VoiceConnectService {
+  rpc JoinRoom (JoinRoomRequest) returns (JoinRoomResponse);
+  rpc LeaveRoom (LeaveRoomRequest) returns (LeaveRoomResponse);
+  rpc SendSignal (SignalMessage) returns (SignalAck);
+  rpc StreamSignals (StreamSignalsRequest) returns (stream SignalEvent);
+  rpc PollSignals (PollSignalsRequest) returns (PollSignalsResponse);
+  rpc GetRoomCounts (GetRoomCountsRequest) returns (GetRoomCountsResponse);
+  rpc CreateCustomRoom (CreateCustomRoomRequest) returns (CreateCustomRoomResponse);
+  rpc UpdatePeerState (PeerStateUpdate) returns (SignalAck);
+  rpc Ping (PingRequest) returns (PingResponse);
+}
+
+message PeerInfo {
+  string id = 1;
+  string user_id = 2;
+  string name = 3;
+  string avatar = 4;
+  string rank = 5;
+  bool is_muted = 6;
+  bool is_speaking = 7;
+  int32 speaking_level = 8;
+}
+
+message CustomRoomInfo {
+  string id = 1;
+  string name = 2;
+  string desc = 3;
+  string emoji = 4;
+  string created_by = 5;
+  int64 created_at = 6;
+}
+
+message JoinRoomRequest {
+  string room_id = 1;
+  string peer_id = 2;
+  string user_id = 3;
+  string name = 4;
+  string avatar = 5;
+  string rank = 6;
+  bool is_muted = 7;
+}
+
+message JoinRoomResponse {
+  bool success = 1;
+  string room_id = 2;
+  string peer_id = 3;
+  repeated PeerInfo peers = 4;
+  string error = 5;
+}
+
+message LeaveRoomRequest {
+  string room_id = 1;
+  string peer_id = 2;
+  string user_id = 3;
+}
+
+message LeaveRoomResponse {
+  bool success = 1;
+}
+
+message SignalMessage {
+  string room_id = 1;
+  string from_id = 2;
+  string target_id = 3;
+  string type = 4; // "offer" | "answer" | "candidate"
+  string payload_json = 5;
+}
+
+message SignalAck {
+  bool success = 1;
+  string error = 2;
+}
+
+message StreamSignalsRequest {
+  string room_id = 1;
+  string peer_id = 2;
+}
+
+message SignalEvent {
+  string event_type = 1; // "signal" | "peer_joined" | "peer_left" | "peer_state" | "peers_snapshot" | "heartbeat"
+  string room_id = 2;
+  string from_id = 3;
+  string signal_type = 4;
+  string payload_json = 5;
+  PeerInfo peer = 6;
+  repeated PeerInfo peers = 7;
+  int64 timestamp = 8;
+}
+
+message PollSignalsRequest {
+  string room_id = 1;
+  string peer_id = 2;
+}
+
+message QueuedSignal {
+  string from_id = 1;
+  string type = 2;
+  string payload_json = 3;
+}
+
+message PollSignalsResponse {
+  bool success = 1;
+  repeated PeerInfo peers = 2;
+  repeated QueuedSignal signals = 3;
+}
+
+message GetRoomCountsRequest {}
+
+message GetRoomCountsResponse {
+  bool success = 1;
+  map<string, int32> counts = 2;
+  repeated CustomRoomInfo custom_rooms = 3;
+}
+
+message CreateCustomRoomRequest {
+  CustomRoomInfo room = 1;
+}
+
+message CreateCustomRoomResponse {
+  bool success = 1;
+  CustomRoomInfo room = 2;
+  string error = 3;
+}
+
+message PeerStateUpdate {
+  string room_id = 1;
+  string peer_id = 2;
+  bool is_muted = 3;
+  bool is_speaking = 4;
+  int32 speaking_level = 5;
+  bool has_muted = 6;
+  bool has_speaking = 7;
+}
+
+message PingRequest {
+  int64 sent_at = 1;
+}
+
+message PingResponse {
+  int64 sent_at = 1;
+  int64 server_time = 2;
+}

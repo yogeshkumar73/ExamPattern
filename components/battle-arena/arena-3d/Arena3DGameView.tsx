@@ -1,0 +1,1606 @@
+"use client"
+
+import { useCallback, useEffect, useRef, useState } from "react"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Arena3DSceneController } from "@/lib/arena-3d/arenaScene"
+import {
+  ARENA_3D_RULES,
+  clampEnergy,
+  clampHp,
+  computeDamage,
+  isTargetInAttackRange,
+  resolveArenaCollisions,
+  resolveWinnerByRules,
+} from "@/lib/arena-3d/rules"
+import { arenaSoundManager } from "@/lib/arena-3d/soundManager"
+import {
+  CHARACTERS_3D,
+  DEFAULT_ROOM_RULES,
+  type Arena3DRoomSnapshot,
+  type AttackType,
+  type CharacterId,
+  type ControlMode,
+  type DamageEvent,
+  type FighterState,
+  type KeyBindings,
+  type MatchResultSummary,
+  type RoomRulesConfig,
+} from "@/lib/arena-3d/types"
+import {
+  Bot,
+  Check,
+  Copy,
+  Crown,
+  Link2,
+  Loader2,
+  LogOut,
+  Medal,
+  Play,
+  RotateCcw,
+  Send,
+  Shield,
+  Skull,
+  Swords,
+  Trophy,
+  Users,
+} from "lucide-react"
+import { Arena3DHud } from "./Arena3DHud"
+import { Arena3DVoiceBar } from "./Arena3DVoiceBar"
+import { TouchControlsOverlay } from "./TouchControlsOverlay"
+
+interface Arena3DGameViewProps {
+  launchMode: "public" | "create_public" | "create_private" | "join_private" | "offline" | "spectate"
+  roomCode?: string
+  roomId?: string
+  botCount?: number
+  roomRules?: RoomRulesConfig
+  user: { id: string; name: string; avatar: string }
+  characterId: CharacterId
+  controlMode: ControlMode
+  keyBindings: KeyBindings
+  onExit: (matchSaved?: boolean) => void
+}
+
+function detectTouchSupport(mode: ControlMode): boolean {
+  if (mode === "touch") return true
+  if (mode === "desktop") return false
+  if (typeof window === "undefined") return false
+  const coarse = window.matchMedia?.("(pointer: coarse)")?.matches
+  const touchPoints = (navigator?.maxTouchPoints || 0) > 0
+  return Boolean(coarse || touchPoints || window.innerWidth < 900)
+}
+
+export function Arena3DGameView({
+  launchMode,
+  roomCode,
+  roomId,
+  botCount = 2,
+  roomRules = DEFAULT_ROOM_RULES,
+  user,
+  characterId,
+  controlMode,
+  keyBindings,
+  onExit,
+}: Arena3DGameViewProps) {
+  const isOffline = launchMode === "offline"
+  const canvasHostRef = useRef<HTMLDivElement | null>(null)
+  const wrapperRef = useRef<HTMLDivElement | null>(null)
+  const sceneCtrlRef = useRef<Arena3DSceneController | null>(null)
+  const eventSourceRef = useRef<EventSource | null>(null)
+
+  const [room, setRoom] = useState<Arena3DRoomSnapshot | null>(null)
+  const [localPlayerId, setLocalPlayerId] = useState<string | null>(null)
+  const [isSpectator, setIsSpectator] = useState(launchMode === "spectate")
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [matchResult, setMatchResult] = useState<MatchResultSummary | null>(null)
+  const [damageEvents, setDamageEvents] = useState<DamageEvent[]>([])
+  const [killFeed, setKillFeed] = useState<Array<{ id: string; text: string; timestamp: number }>>([])
+  const [isPaused, setIsPaused] = useState(false)
+  const [isMuted, setIsMuted] = useState(() => arenaSoundManager.getSettings().muted)
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [isRotateMode, setIsRotateMode] = useState(false)
+  const [isLandscapeCompact, setIsLandscapeCompact] = useState(false)
+  const [showConsolePad, setShowConsolePad] = useState(() => controlMode !== "desktop")
+  const [copiedCode, setCopiedCode] = useState(false)
+  const [copiedLink, setCopiedLink] = useState(false)
+
+  // Invite students panel state
+  const [students, setStudents] = useState<Array<{ id: string; name: string; email?: string }>>([])
+  const [invitedIds, setInvitedIds] = useState<Set<string>>(new Set())
+  const [inviteStatus, setInviteStatus] = useState<string | null>(null)
+
+  // Live simulation refs
+  const roomRef = useRef<Arena3DRoomSnapshot | null>(null)
+  const localPlayerIdRef = useRef<string | null>(null)
+  const localPhysRef = useRef({
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    rotY: 0,
+    isBlocking: false,
+    isSprinting: false,
+    dodgeUntil: 0,
+    dodgeDirX: 0,
+    dodgeDirZ: 0,
+    lastDodgeAt: 0,
+    lastAttackAt: { punch: 0, kick: 0, special: 0 } as Record<AttackType, number>,
+    attackSeq: 0,
+  })
+  const keysDownRef = useRef<Set<string>>(new Set())
+  const touchMoveRef = useRef({ dx: 0, dz: 0, sprinting: false })
+  const isPausedRef = useRef(false)
+  const triggerAttackRef = useRef<(type: AttackType) => void>(() => {})
+  const savedMatchRef = useRef(false)
+  const offlineBotsMetaRef = useRef<
+    Record<string, { lastAttackAt: Record<AttackType, number>; lastDodgeAt: number; strafeDir: number; nextDecisionAt: number }>
+  >({})
+  const offlineStartTimeRef = useRef<number>(0)
+
+  useEffect(() => {
+    isPausedRef.current = isPaused
+  }, [isPaused])
+
+  useEffect(() => {
+    setShowConsolePad(controlMode === "touch" || controlMode === "auto" || detectTouchSupport(controlMode))
+  }, [controlMode])
+
+  useEffect(() => {
+    wrapperRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })
+  }, [])
+
+  useEffect(() => {
+    const onFs = () => {
+      const fsActive = Boolean(document.fullscreenElement)
+      setIsFullscreen(fsActive)
+      if (!fsActive) setIsRotateMode(false)
+      setTimeout(() => sceneCtrlRef.current?.forceResize(), 120)
+    }
+    const updateOrientationState = () => {
+      if (typeof window === "undefined") return
+      const landscape = window.innerWidth > window.innerHeight
+      setIsLandscapeCompact(landscape && window.innerHeight <= 560)
+      setTimeout(() => sceneCtrlRef.current?.forceResize(), 140)
+    }
+    updateOrientationState()
+    document.addEventListener("fullscreenchange", onFs)
+    window.addEventListener("orientationchange", updateOrientationState)
+    window.addEventListener("resize", updateOrientationState)
+    return () => {
+      document.removeEventListener("fullscreenchange", onFs)
+      window.removeEventListener("orientationchange", updateOrientationState)
+      window.removeEventListener("resize", updateOrientationState)
+      try {
+        ;(screen.orientation as any)?.unlock?.()
+      } catch {}
+    }
+  }, [])
+
+  const persistOfflineMatchSummary = useCallback(async (summary: MatchResultSummary) => {
+    if (savedMatchRef.current) return
+    savedMatchRef.current = true
+    try {
+      await fetch("/api/arena/arena-3d", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(summary),
+      })
+    } catch {}
+  }, [])
+
+  const initOfflineRoom = useCallback(() => {
+    savedMatchRef.current = false
+    setMatchResult(null)
+    setDamageEvents([])
+    setKillFeed([])
+    const clampedBots = Math.max(1, Math.min(3, botCount))
+    const myId = `p3d_local_${user.id}`
+    const roster: FighterState[] = []
+
+    const sp0 = ARENA_3D_RULES.SPAWN_POINTS[0]
+    roster.push({
+      playerId: myId,
+      userId: user.id,
+      name: user.name,
+      avatar: user.avatar,
+      characterId,
+      team: roomRules.teamMode === "team" ? "alpha" : "solo",
+      isBot: false,
+      status: "ready",
+      ready: true,
+      disconnected: false,
+      x: sp0.x,
+      y: 0,
+      z: sp0.z,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      rotY: sp0.rotY,
+      hp: roomRules.startingHp,
+      maxHp: roomRules.startingHp,
+      energy: ARENA_3D_RULES.MAX_ENERGY,
+      maxEnergy: ARENA_3D_RULES.MAX_ENERGY,
+      isBlocking: false,
+      isSprinting: false,
+      action: "idle",
+      actionUntil: 0,
+      kills: 0,
+      damageDealt: 0,
+      eliminated: false,
+      eliminatedAt: null,
+    })
+
+    const botPool = CHARACTERS_3D.filter((c) => c.id !== characterId)
+    offlineBotsMetaRef.current = {}
+    for (let i = 0; i < clampedBots; i++) {
+      const botChar = botPool[i % botPool.length]
+      const sp = ARENA_3D_RULES.SPAWN_POINTS[(i + 1) % ARENA_3D_RULES.SPAWN_POINTS.length]
+      const botId = `bot_${i + 1}`
+      roster.push({
+        playerId: botId,
+        userId: botId,
+        name: `${botChar.name} (AI)`,
+        avatar: "",
+        characterId: botChar.id,
+        team: roomRules.teamMode === "team" ? (i % 2 === 0 ? "beta" : "alpha") : "solo",
+        isBot: true,
+        status: "ready",
+        ready: true,
+        disconnected: false,
+        x: sp.x,
+        y: 0,
+        z: sp.z,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        rotY: sp.rotY,
+        hp: roomRules.startingHp,
+        maxHp: roomRules.startingHp,
+        energy: ARENA_3D_RULES.MAX_ENERGY,
+        maxEnergy: ARENA_3D_RULES.MAX_ENERGY,
+        isBlocking: false,
+        isSprinting: false,
+        action: "idle",
+        actionUntil: 0,
+        kills: 0,
+        damageDealt: 0,
+        eliminated: false,
+        eliminatedAt: null,
+      })
+      offlineBotsMetaRef.current[botId] = {
+        lastAttackAt: { punch: 0, kick: 0, special: 0 },
+        lastDodgeAt: 0,
+        strafeDir: i % 2 === 0 ? 1 : -1,
+        nextDecisionAt: 0,
+      }
+    }
+
+    localPhysRef.current = {
+      ...localPhysRef.current,
+      x: sp0.x,
+      y: 0,
+      z: sp0.z,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      rotY: sp0.rotY,
+      isBlocking: false,
+      isSprinting: false,
+    }
+
+    const snap: Arena3DRoomSnapshot = {
+      roomId: `offline_${Date.now()}`,
+      roomCode: "OFFLINE",
+      isPrivate: true,
+      hostPlayerId: myId,
+      status: "countdown",
+      countdownSeconds: 3,
+      matchTimerSeconds: roomRules.matchDurationSeconds,
+      maxPlayers: clampedBots + 1,
+      minPlayers: 2,
+      players: roster,
+      spectatorCount: 0,
+      winnerId: null,
+      winnerName: null,
+      winnerTeam: null,
+      isDraw: false,
+      winReason: null,
+      rules: roomRules,
+    }
+    localPlayerIdRef.current = myId
+    setLocalPlayerId(myId)
+    roomRef.current = snap
+    setRoom(snap)
+  }, [botCount, characterId, roomRules, user.avatar, user.id, user.name])
+
+  // Load registered students for Invite Notifications
+  useEffect(() => {
+    if (isOffline) return
+    fetch(`/api/notifications?action=recipients&userId=${encodeURIComponent(user.id)}`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.success && Array.isArray(d.recipients)) {
+          setStudents(
+            d.recipients
+              .filter((s: any) => String(s._id || s.id) !== user.id)
+              .map((s: any) => ({ id: String(s._id || s.id), name: s.name || "Student", email: s.email }))
+          )
+        }
+      })
+      .catch(() => {})
+  }, [isOffline, user.id])
+
+  // Connect Online Room via Full-Duplex HTTP/2 SSE + FastAPI Bridge (/api/arena/arena-3d/live)
+  useEffect(() => {
+    arenaSoundManager.init()
+
+    if (isOffline) {
+      initOfflineRoom()
+      return () => {
+        arenaSoundManager.stopMusic()
+      }
+    }
+
+    let cancelled = false
+    let joinedPlayerId: string | null = null
+    let joinedRoomId: string | null = null
+
+    const connectRoom = async () => {
+      try {
+        setErrorMsg(null)
+        const isCreate = launchMode === "create_private" || launchMode === "create_public"
+        const res = await fetch("/api/arena/arena-3d/live", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            isCreate
+              ? {
+                  action: "create",
+                  isPrivate: launchMode === "create_private",
+                  userId: user.id,
+                  name: user.name,
+                  avatar: user.avatar,
+                  characterId,
+                  rules: roomRules,
+                }
+              : {
+                  action: "join",
+                  mode: launchMode,
+                  roomId,
+                  roomCode,
+                  userId: user.id,
+                  name: user.name,
+                  avatar: user.avatar,
+                  characterId,
+                  rules: roomRules,
+                  spectate: launchMode === "spectate",
+                }
+          ),
+        })
+
+        const data = await res.json().catch(() => null)
+        if (cancelled) return
+
+        if (!res.ok || !data?.success || !data?.room) {
+          setErrorMsg(data?.error || "Unable to open 3D Arena room.")
+          return
+        }
+
+        joinedPlayerId = data.playerId || null
+        joinedRoomId = data.room.roomId
+        localPlayerIdRef.current = joinedPlayerId
+        setLocalPlayerId(joinedPlayerId)
+        setIsSpectator(Boolean(data.isSpectator))
+        roomRef.current = data.room
+        setRoom(data.room)
+
+        const me = data.room.players.find((p: FighterState) => p.playerId === joinedPlayerId)
+        if (me) {
+          localPhysRef.current.x = me.x
+          localPhysRef.current.y = me.y
+          localPhysRef.current.z = me.z
+          localPhysRef.current.rotY = me.rotY
+        }
+
+        // Open Full-Duplex SSE Multicast Stream for real-time room & combat events
+        eventSourceRef.current?.close()
+        const es = new EventSource(
+          `/api/arena/arena-3d/live?action=stream&roomId=${encodeURIComponent(data.room.roomId)}&playerId=${encodeURIComponent(joinedPlayerId || "spectator")}`
+        )
+        eventSourceRef.current = es
+
+        es.addEventListener("room_state", (e: MessageEvent) => {
+          try {
+            const snap: Arena3DRoomSnapshot = JSON.parse(e.data)
+            const prevStatus = roomRef.current?.status
+            roomRef.current = snap
+            setRoom(snap)
+            const myFighter = snap.players.find((p) => p.playerId === localPlayerIdRef.current)
+            if (myFighter && snap.status === "active") {
+              if (prevStatus !== "active") {
+                localPhysRef.current.x = myFighter.x
+                localPhysRef.current.y = myFighter.y
+                localPhysRef.current.z = myFighter.z
+                localPhysRef.current.rotY = myFighter.rotY
+                arenaSoundManager.startMusic()
+              } else {
+                const drift = Math.hypot(myFighter.x - localPhysRef.current.x, myFighter.z - localPhysRef.current.z)
+                if (drift > 2.4) {
+                  localPhysRef.current.x = myFighter.x
+                  localPhysRef.current.z = myFighter.z
+                }
+              }
+            }
+          } catch {}
+        })
+
+        es.addEventListener("countdown", (e: MessageEvent) => {
+          try {
+            const { seconds } = JSON.parse(e.data)
+            arenaSoundManager.play("countdown")
+            setRoom((prev) => (prev ? { ...prev, status: "countdown", countdownSeconds: seconds } : prev))
+          } catch {}
+        })
+
+        es.addEventListener("match_start", (e: MessageEvent) => {
+          try {
+            const snap: Arena3DRoomSnapshot = JSON.parse(e.data)
+            roomRef.current = snap
+            setRoom(snap)
+            const myFighter = snap.players.find((p) => p.playerId === localPlayerIdRef.current)
+            if (myFighter) {
+              localPhysRef.current.x = myFighter.x
+              localPhysRef.current.y = myFighter.y
+              localPhysRef.current.z = myFighter.z
+              localPhysRef.current.rotY = myFighter.rotY
+            }
+            arenaSoundManager.startMusic()
+          } catch {}
+        })
+
+        es.addEventListener("attack_fx", (e: MessageEvent) => {
+          try {
+            const fx = JSON.parse(e.data)
+            sceneCtrlRef.current?.spawnAttackFx(fx.x, fx.y, fx.z, fx.rotY, fx.type)
+            if (fx.attackerId !== localPlayerIdRef.current) {
+              arenaSoundManager.play(fx.type)
+            }
+          } catch {}
+        })
+
+        es.addEventListener("hit", (e: MessageEvent) => {
+          try {
+            const ev: DamageEvent = JSON.parse(e.data)
+            sceneCtrlRef.current?.spawnHitSparks(ev.x, ev.y, ev.z, ev.blocked)
+            arenaSoundManager.play(ev.blocked ? "block" : "hit")
+            setDamageEvents((prev) => [...prev.slice(-5), ev])
+          } catch {}
+        })
+
+        es.addEventListener("elimination", (e: MessageEvent) => {
+          try {
+            const ev = JSON.parse(e.data)
+            arenaSoundManager.play("elimination")
+            setKillFeed((prev) => [
+              ...prev.slice(-4),
+              { id: `kf_${ev.timestamp}_${Math.random()}`, text: `${ev.attackerName} eliminated ${ev.targetName}`, timestamp: ev.timestamp },
+            ])
+          } catch {}
+        })
+
+        es.addEventListener("match_end", (e: MessageEvent) => {
+          try {
+            const summary: MatchResultSummary = JSON.parse(e.data)
+            arenaSoundManager.stopMusic()
+            arenaSoundManager.play("victory")
+            setMatchResult(summary)
+          } catch {}
+        })
+      } catch {
+        if (!cancelled) {
+          setErrorMsg("Failed to initialize 3D Arena room.")
+        }
+      }
+    }
+
+    connectRoom()
+
+    return () => {
+      cancelled = true
+      arenaSoundManager.stopMusic()
+      eventSourceRef.current?.close()
+      eventSourceRef.current = null
+      if (joinedRoomId && joinedPlayerId) {
+        fetch("/api/arena/arena-3d/live", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "leave", roomId: joinedRoomId, playerId: joinedPlayerId }),
+        }).catch(() => {})
+      }
+    }
+  }, [characterId, initOfflineRoom, isOffline, launchMode, roomCode, roomId, roomRules, user.avatar, user.id, user.name])
+
+  // Three.js Scene setup with WebGL exception guard + click-vs-drag camera orbit
+  useEffect(() => {
+    const host = canvasHostRef.current
+    if (!host) return
+    let ctrl: Arena3DSceneController | null = null
+    try {
+      ctrl = new Arena3DSceneController(host)
+      sceneCtrlRef.current = ctrl
+    } catch (err) {
+      console.error("[Arena3D] WebGL initialization failed:", err)
+      setErrorMsg("3D graphics could not initialize on this browser/GPU. Try enabling hardware acceleration or another browser.")
+      return
+    }
+
+    const dom = ctrl.getDomElement()
+    let dragging = false
+    let downX = 0
+    let downY = 0
+    let lastX = 0
+    let lastY = 0
+    let movedPx = 0
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button === 2) return
+      dragging = true
+      downX = e.clientX
+      downY = e.clientY
+      lastX = e.clientX
+      lastY = e.clientY
+      movedPx = 0
+    }
+    const onPointerMove = (e: PointerEvent) => {
+      if (!dragging || !ctrl) return
+      const dx = e.clientX - lastX
+      const dy = e.clientY - lastY
+      movedPx = Math.max(movedPx, Math.hypot(e.clientX - downX, e.clientY - downY))
+      lastX = e.clientX
+      lastY = e.clientY
+      ctrl.adjustCameraOrbit(-dx * 0.006, dy * 0.004)
+    }
+    const onPointerUp = (e: PointerEvent) => {
+      if (dragging && e.button === 0 && movedPx < 6 && !isPausedRef.current && roomRef.current?.status === "active") {
+        if (e.target === dom && e.pointerType === "mouse") {
+          triggerAttackRef.current("punch")
+        }
+      }
+      dragging = false
+    }
+    const onContextMenu = (e: MouseEvent) => e.preventDefault()
+
+    dom.addEventListener("pointerdown", onPointerDown)
+    window.addEventListener("pointermove", onPointerMove)
+    window.addEventListener("pointerup", onPointerUp)
+    dom.addEventListener("contextmenu", onContextMenu)
+
+    return () => {
+      dom.removeEventListener("pointerdown", onPointerDown)
+      window.removeEventListener("pointermove", onPointerMove)
+      window.removeEventListener("pointerup", onPointerUp)
+      dom.removeEventListener("contextmenu", onContextMenu)
+      ctrl?.dispose()
+      sceneCtrlRef.current = null
+    }
+  }, [])
+
+  const postRoomAction = useCallback(async (action: string, extra: Record<string, any> = {}) => {
+    const rId = roomRef.current?.roomId
+    const pId = localPlayerIdRef.current
+    if (!rId) return null
+    try {
+      const res = await fetch("/api/arena/arena-3d/live", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, roomId: rId, playerId: pId, ...extra }),
+      })
+      return await res.json().catch(() => null)
+    } catch {
+      return null
+    }
+  }, [])
+
+  const applyOfflineAttack = useCallback((currentRoom: Arena3DRoomSnapshot, attacker: FighterState, type: AttackType) => {
+    const spec = ARENA_3D_RULES.ATTACKS[type]
+    const now = Date.now()
+    for (const target of currentRoom.players) {
+      if (target.playerId === attacker.playerId) continue
+      if (currentRoom.rules?.teamMode === "team" && !currentRoom.rules?.friendlyFire && target.team === attacker.team) continue
+      if (!isTargetInAttackRange(attacker, target, type)) continue
+
+      const blocked = Boolean(target.isBlocking)
+      const dmg = computeDamage(spec.damage, blocked)
+      target.hp = clampHp(target.hp - dmg, target.maxHp)
+      attacker.damageDealt += dmg
+      if (spec.energyGainOnHit > 0) {
+        attacker.energy = clampEnergy(attacker.energy + spec.energyGainOnHit)
+      }
+
+      sceneCtrlRef.current?.spawnHitSparks(target.x, target.y + 1.2, target.z, blocked)
+      arenaSoundManager.play(blocked ? "block" : "hit")
+
+      const eliminatedNow = target.hp <= 0
+      setDamageEvents((prev) => [
+        ...prev.slice(-5),
+        {
+          id: `hit_${now}_${Math.random()}`,
+          attackerId: attacker.playerId,
+          attackerName: attacker.name,
+          targetId: target.playerId,
+          targetName: target.name,
+          attackType: type,
+          damage: dmg,
+          blocked,
+          x: target.x,
+          y: target.y + 1.2,
+          z: target.z,
+          eliminated: eliminatedNow,
+          timestamp: now,
+        },
+      ])
+
+      if (eliminatedNow) {
+        target.hp = 0
+        target.eliminated = true
+        target.status = "eliminated"
+        target.isBlocking = false
+        target.action = "defeat"
+        target.actionUntil = now + 60000
+        target.eliminatedAt = now
+        attacker.kills += 1
+        arenaSoundManager.play("elimination")
+        setKillFeed((prev) => [
+          ...prev.slice(-4),
+          { id: `kf_${now}_${Math.random()}`, text: `${attacker.name} eliminated ${target.name}`, timestamp: now },
+        ])
+      } else {
+        target.action = blocked ? "block" : "hit"
+        target.actionUntil = now + 220
+      }
+    }
+
+    if (currentRoom.rules?.teamMode === "team") {
+      const aliveAlpha = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0 && p.team === "alpha").length
+      const aliveBeta = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0 && p.team === "beta").length
+      if (aliveAlpha === 0 || aliveBeta === 0) finishOfflineMatch(currentRoom)
+    } else {
+      const alive = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0)
+      if (alive.length <= 1) finishOfflineMatch(currentRoom)
+    }
+  }, [])
+
+  const finishOfflineMatch = useCallback(
+    (currentRoom: Arena3DRoomSnapshot) => {
+      if (currentRoom.status === "finished") return
+      const teamMode = currentRoom.rules?.teamMode || "ffa"
+      const outcome = resolveWinnerByRules(currentRoom.players, teamMode)
+      currentRoom.status = "finished"
+      currentRoom.winnerId = outcome.winnerId
+      currentRoom.winnerName = outcome.winnerName
+      currentRoom.winnerTeam = (outcome.winnerTeam as any) || null
+      currentRoom.isDraw = outcome.isDraw
+      currentRoom.winReason = outcome.reason
+
+      const durationSeconds = offlineStartTimeRef.current
+        ? Math.max(1, Math.round((Date.now() - offlineStartTimeRef.current) / 1000))
+        : 1
+
+      const sorted = [...currentRoom.players].sort((a, b) => {
+        if (teamMode === "team" && outcome.winnerTeam) {
+          const aw = a.team === outcome.winnerTeam
+          const bw = b.team === outcome.winnerTeam
+          if (aw !== bw) return aw ? -1 : 1
+        }
+        if (a.playerId === outcome.winnerId) return -1
+        if (b.playerId === outcome.winnerId) return 1
+        if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1
+        if (b.hp !== a.hp) return b.hp - a.hp
+        return b.kills - a.kills
+      })
+
+      const summary: MatchResultSummary = {
+        roomId: currentRoom.roomId,
+        mode: "offline",
+        teamMode,
+        winnerId: outcome.winnerId,
+        winnerName: outcome.winnerName,
+        winnerTeam: (outcome.winnerTeam as any) || null,
+        isDraw: outcome.isDraw,
+        reason: outcome.reason,
+        durationSeconds,
+        rankings: sorted.map((p, idx) => {
+          const isWinner = !outcome.isDraw && (teamMode === "team" ? p.team === outcome.winnerTeam : p.playerId === outcome.winnerId)
+          return {
+            playerId: p.playerId,
+            userId: p.userId,
+            name: p.name,
+            characterId: p.characterId,
+            team: p.team || "solo",
+            isBot: p.isBot,
+            placement: idx + 1,
+            score: Math.round(p.kills * 120 + p.damageDealt * 1.5 + p.hp * 2 + (isWinner ? 200 : 0)),
+            kills: p.kills,
+            damageDealt: Math.round(p.damageDealt),
+            hpRemaining: p.hp,
+            eliminated: p.eliminated,
+            xpGained: isWinner ? 110 + p.kills * 30 : 40 + p.kills * 20,
+            coinsGained: isWinner ? 50 + p.kills * 15 : 15 + p.kills * 5,
+          }
+        }),
+      }
+
+      arenaSoundManager.stopMusic()
+      arenaSoundManager.play("victory")
+      setRoom({ ...currentRoom })
+      setMatchResult(summary)
+      persistOfflineMatchSummary(summary)
+    },
+    [persistOfflineMatchSummary]
+  )
+
+  const triggerAttack = useCallback(
+    (type: AttackType) => {
+      const currentRoom = roomRef.current
+      const myId = localPlayerIdRef.current
+      if (!currentRoom || currentRoom.status !== "active" || !myId || isPausedRef.current) return
+      const me = currentRoom.players.find((p) => p.playerId === myId)
+      if (!me || me.eliminated || me.hp <= 0) return
+
+      const spec = ARENA_3D_RULES.ATTACKS[type]
+      const energyCost = type === "special" ? (currentRoom.rules?.specialEnergyCost ?? spec.energyCost) : spec.energyCost
+      const now = Date.now()
+      if (now - localPhysRef.current.lastAttackAt[type] < spec.cooldownMs) return
+      if (me.energy < energyCost) return
+
+      localPhysRef.current.lastAttackAt[type] = now
+      localPhysRef.current.attackSeq += 1
+      localPhysRef.current.isBlocking = false
+      me.action = type
+      me.actionUntil = now + spec.animMs
+      arenaSoundManager.play(type)
+
+      if (isOffline) {
+        me.energy = clampEnergy(me.energy - energyCost)
+        sceneCtrlRef.current?.spawnAttackFx(localPhysRef.current.x, localPhysRef.current.y, localPhysRef.current.z, localPhysRef.current.rotY, type)
+        applyOfflineAttack(currentRoom, me, type)
+      } else {
+        postRoomAction("attack", { type, seq: localPhysRef.current.attackSeq })
+      }
+    },
+    [applyOfflineAttack, isOffline, postRoomAction]
+  )
+
+  useEffect(() => {
+    triggerAttackRef.current = triggerAttack
+  }, [triggerAttack])
+
+  const triggerJump = useCallback(() => {
+    const currentRoom = roomRef.current
+    const myId = localPlayerIdRef.current
+    if (!currentRoom || currentRoom.status !== "active" || !myId || isPausedRef.current) return
+    const me = currentRoom.players.find((p) => p.playerId === myId)
+    if (!me || me.eliminated || me.hp <= 0) return
+    if (localPhysRef.current.y <= 0.05) {
+      localPhysRef.current.vy = ARENA_3D_RULES.JUMP_VELOCITY
+      arenaSoundManager.play("jump")
+    }
+  }, [])
+
+  const triggerDodge = useCallback(() => {
+    const currentRoom = roomRef.current
+    const myId = localPlayerIdRef.current
+    if (!currentRoom || currentRoom.status !== "active" || !myId || isPausedRef.current) return
+    const me = currentRoom.players.find((p) => p.playerId === myId)
+    if (!me || me.eliminated || me.hp <= 0) return
+    const now = Date.now()
+    if (now - localPhysRef.current.lastDodgeAt < ARENA_3D_RULES.DODGE_COOLDOWN_MS) return
+
+    localPhysRef.current.lastDodgeAt = now
+    localPhysRef.current.dodgeUntil = now + ARENA_3D_RULES.DODGE_DURATION_MS
+    localPhysRef.current.dodgeDirX = Math.sin(localPhysRef.current.rotY)
+    localPhysRef.current.dodgeDirZ = Math.cos(localPhysRef.current.rotY)
+    me.action = "dodge"
+    me.actionUntil = now + ARENA_3D_RULES.DODGE_DURATION_MS
+    arenaSoundManager.play("dodge")
+    if (!isOffline) postRoomAction("dodge")
+  }, [isOffline, postRoomAction])
+
+  // Flexible Keyboard & Mouse inputs (with blur/visibility stuck-key cleanup)
+  useEffect(() => {
+    const clearInputs = () => {
+      keysDownRef.current.clear()
+      touchMoveRef.current = { dx: 0, dz: 0, sprinting: false }
+      localPhysRef.current.isBlocking = false
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      try {
+        if (["INPUT", "TEXTAREA", "SELECT"].includes((e.target as HTMLElement)?.tagName)) return
+        arenaSoundManager.unlockAudio()
+        if (e.code === keyBindings.pause) {
+          if (!e.repeat) setIsPaused((p) => !p)
+          return
+        }
+        if (e.code === "KeyR" && !e.repeat) {
+          sceneCtrlRef.current?.resetCamera()
+          return
+        }
+        keysDownRef.current.add(e.code)
+        if (e.repeat) return
+
+        if (e.code === keyBindings.block) {
+          arenaSoundManager.play("block")
+        } else if (e.code === keyBindings.jump) {
+          e.preventDefault()
+          triggerJump()
+        } else if (e.code === keyBindings.special) triggerAttack("special")
+        else if (e.code === keyBindings.punchKey) triggerAttack("punch")
+        else if (e.code === keyBindings.kickKey) triggerAttack("kick")
+        else if (e.code === keyBindings.dodge) triggerDodge()
+      } catch {}
+    }
+    const onKeyUp = (e: KeyboardEvent) => keysDownRef.current.delete(e.code)
+
+    const host = canvasHostRef.current
+    const onMouseDown = (e: MouseEvent) => {
+      try {
+        arenaSoundManager.unlockAudio()
+        if (isPausedRef.current) return
+        if (e.target !== sceneCtrlRef.current?.getDomElement()) return
+        if (roomRef.current?.status !== "active") return
+        // Right-click triggers kick immediately; left-click punch fires on pointerup (<6px drag) so camera orbit works cleanly
+        if (e.button === 2) triggerAttack("kick")
+      } catch {}
+    }
+
+    window.addEventListener("keydown", onKeyDown)
+    window.addEventListener("keyup", onKeyUp)
+    window.addEventListener("blur", clearInputs)
+    document.addEventListener("visibilitychange", clearInputs)
+    host?.addEventListener("mousedown", onMouseDown)
+    return () => {
+      window.removeEventListener("keydown", onKeyDown)
+      window.removeEventListener("keyup", onKeyUp)
+      window.removeEventListener("blur", clearInputs)
+      document.removeEventListener("visibilitychange", clearInputs)
+      host?.removeEventListener("mousedown", onMouseDown)
+    }
+  }, [keyBindings, triggerAttack, triggerDodge, triggerJump])
+
+  // 60fps Game Loop (exception-guarded so frame glitches never collapse UI)
+  useEffect(() => {
+    let raf = 0
+    let lastTime = performance.now()
+    let lastNetEmit = 0
+    let lastSecTick = Date.now()
+
+    const loop = (nowPerf: number) => {
+      raf = requestAnimationFrame(loop)
+      try {
+        const dt = Math.min(0.05, Math.max(0.001, (nowPerf - lastTime) / 1000))
+        lastTime = nowPerf
+
+        const currentRoom = roomRef.current
+        const ctrl = sceneCtrlRef.current
+        if (!currentRoom || !ctrl) return
+
+        const nowMs = Date.now()
+
+      if (isOffline && !isPausedRef.current) {
+        if (currentRoom.status === "countdown") {
+          if (nowMs - lastSecTick >= 1000) {
+            lastSecTick = nowMs
+            currentRoom.countdownSeconds -= 1
+            if (currentRoom.countdownSeconds <= 0) {
+              currentRoom.status = "active"
+              offlineStartTimeRef.current = nowMs
+              arenaSoundManager.startMusic()
+            } else {
+              arenaSoundManager.play("countdown")
+            }
+            setRoom({ ...currentRoom })
+          }
+        } else if (currentRoom.status === "active") {
+          if (nowMs - lastSecTick >= 1000) {
+            lastSecTick = nowMs
+            currentRoom.matchTimerSeconds = Math.max(0, currentRoom.matchTimerSeconds - 1)
+            if (currentRoom.matchTimerSeconds <= 0) finishOfflineMatch(currentRoom)
+            else setRoom({ ...currentRoom })
+          }
+        }
+      }
+
+      const myId = localPlayerIdRef.current
+      const me = myId ? currentRoom.players.find((p) => p.playerId === myId) : undefined
+      if (me && !me.eliminated && currentRoom.status === "active" && !isPausedRef.current) {
+        const phys = localPhysRef.current
+        const keys = keysDownRef.current
+
+        let inputX = 0
+        let inputZ = 0
+        if (keys.has(keyBindings.forward) || keys.has("ArrowUp")) inputZ += 1
+        if (keys.has(keyBindings.backward) || keys.has("ArrowDown")) inputZ -= 1
+        if (keys.has(keyBindings.left) || keys.has("ArrowLeft")) inputX -= 1
+        if (keys.has(keyBindings.right) || keys.has("ArrowRight")) inputX += 1
+
+        if (touchMoveRef.current.dx !== 0 || touchMoveRef.current.dz !== 0) {
+          inputX = touchMoveRef.current.dx
+          inputZ = touchMoveRef.current.dz
+        }
+
+        const isBlocking = keys.has(keyBindings.block) || phys.isBlocking
+        const isSprinting = (keys.has(keyBindings.run) || touchMoveRef.current.sprinting) && !isBlocking
+
+        if (nowMs < phys.dodgeUntil) {
+          phys.vx = phys.dodgeDirX * ARENA_3D_RULES.DODGE_SPEED
+          phys.vz = phys.dodgeDirZ * ARENA_3D_RULES.DODGE_SPEED
+        } else {
+          const len = Math.hypot(inputX, inputZ)
+          if (len > 0.05) {
+            const nx = inputX / len
+            const nz = inputZ / len
+            const yaw = ctrl.getCameraYaw()
+            const worldX = nz * Math.sin(yaw) - nx * Math.cos(yaw)
+            const worldZ = nz * Math.cos(yaw) + nx * Math.sin(yaw)
+            const speed = isBlocking
+              ? ARENA_3D_RULES.BLOCK_SPEED
+              : isSprinting
+              ? ARENA_3D_RULES.RUN_SPEED
+              : ARENA_3D_RULES.WALK_SPEED
+            phys.vx = worldX * speed
+            phys.vz = worldZ * speed
+            phys.rotY = Math.atan2(worldX, worldZ)
+          } else {
+            phys.vx = 0
+            phys.vz = 0
+          }
+        }
+
+        const nextPos = resolveArenaCollisions(phys.x + phys.vx * dt, phys.z + phys.vz * dt)
+        phys.x = nextPos.x
+        phys.z = nextPos.z
+
+        phys.vy -= ARENA_3D_RULES.GRAVITY * dt
+        phys.y += phys.vy * dt
+        if (phys.y <= 0) {
+          phys.y = 0
+          phys.vy = 0
+        }
+
+        me.x = phys.x
+        me.y = phys.y
+        me.z = phys.z
+        me.vx = phys.vx
+        me.vy = phys.vy
+        me.vz = phys.vz
+        me.rotY = phys.rotY
+        me.isBlocking = isBlocking && nowMs > me.actionUntil
+        me.isSprinting = isSprinting
+        if (nowMs > me.actionUntil) {
+          if (me.isBlocking) me.action = "block"
+          else if (me.y > 0.12) me.action = "jump"
+          else if (Math.hypot(phys.vx, phys.vz) > 0.4) {
+            me.action = isSprinting ? "run" : "walk"
+            arenaSoundManager.playStep(isSprinting)
+          } else me.action = "idle"
+        }
+
+        if (isOffline) {
+          me.energy = clampEnergy(me.energy + ARENA_3D_RULES.ENERGY_REGEN_PER_SEC * dt)
+        } else if (nowPerf - lastNetEmit > 85) {
+          lastNetEmit = nowPerf
+          postRoomAction("move", {
+            x: phys.x,
+            y: phys.y,
+            z: phys.z,
+            rotY: phys.rotY,
+            isBlocking: me.isBlocking,
+            isSprinting: me.isSprinting,
+            action: me.action,
+          })
+        }
+      }
+
+      if (isOffline && currentRoom.status === "active" && !isPausedRef.current) {
+        const aliveFighters = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0)
+        for (const bot of currentRoom.players) {
+          if (!bot.isBot || bot.eliminated || bot.hp <= 0) continue
+          const meta = offlineBotsMetaRef.current[bot.playerId]
+          if (!meta) continue
+
+          bot.energy = clampEnergy(bot.energy + ARENA_3D_RULES.ENERGY_REGEN_PER_SEC * dt)
+          const targets = aliveFighters.filter(
+            (t) => t.playerId !== bot.playerId && (currentRoom.rules?.teamMode !== "team" || t.team !== bot.team)
+          )
+          if (targets.length === 0) continue
+
+          let nearest = targets[0]
+          let minD = Math.hypot(nearest.x - bot.x, nearest.z - bot.z)
+          for (const t of targets.slice(1)) {
+            const d = Math.hypot(t.x - bot.x, t.z - bot.z)
+            if (d < minD) {
+              minD = d
+              nearest = t
+            }
+          }
+
+          const dx = nearest.x - bot.x
+          const dz = nearest.z - bot.z
+          bot.rotY = Math.atan2(dx, dz)
+
+          if (nowMs > meta.nextDecisionAt) {
+            meta.nextDecisionAt = nowMs + 500 + Math.random() * 500
+            if (Math.random() < 0.25) meta.strafeDir *= -1
+            bot.isBlocking = minD < 3.2 && nearest.action !== "idle" && Math.random() < 0.35
+          }
+
+          if (minD > 2.3) {
+            const spd = minD > 6 ? ARENA_3D_RULES.RUN_SPEED * 0.85 : ARENA_3D_RULES.WALK_SPEED
+            const pos = resolveArenaCollisions(
+              bot.x + (dx / Math.max(0.01, minD)) * spd * dt,
+              bot.z + (dz / Math.max(0.01, minD)) * spd * dt
+            )
+            bot.x = pos.x
+            bot.z = pos.z
+            if (nowMs > bot.actionUntil) bot.action = spd > 7 ? "run" : "walk"
+          } else {
+            const sx = (-dz / Math.max(0.01, minD)) * meta.strafeDir * 3.0
+            const sz = (dx / Math.max(0.01, minD)) * meta.strafeDir * 3.0
+            const pos = resolveArenaCollisions(bot.x + sx * dt, bot.z + sz * dt)
+            bot.x = pos.x
+            bot.z = pos.z
+
+            if (!bot.isBlocking) {
+              const spCost = currentRoom.rules?.specialEnergyCost ?? 40
+              if (bot.energy >= spCost && nowMs - meta.lastAttackAt.special >= 2800 && Math.random() < 0.3) {
+                meta.lastAttackAt.special = nowMs
+                bot.energy = clampEnergy(bot.energy - spCost)
+                bot.action = "special"
+                bot.actionUntil = nowMs + 520
+                ctrl.spawnAttackFx(bot.x, bot.y, bot.z, bot.rotY, "special")
+                arenaSoundManager.play("special")
+                applyOfflineAttack(currentRoom, bot, "special")
+              } else if (nowMs - meta.lastAttackAt.kick >= 950 && Math.random() < 0.45) {
+                meta.lastAttackAt.kick = nowMs
+                bot.action = "kick"
+                bot.actionUntil = nowMs + 360
+                ctrl.spawnAttackFx(bot.x, bot.y, bot.z, bot.rotY, "kick")
+                arenaSoundManager.play("kick")
+                applyOfflineAttack(currentRoom, bot, "kick")
+              } else if (nowMs - meta.lastAttackAt.punch >= 550) {
+                meta.lastAttackAt.punch = nowMs
+                bot.action = "punch"
+                bot.actionUntil = nowMs + 260
+                ctrl.spawnAttackFx(bot.x, bot.y, bot.z, bot.rotY, "punch")
+                arenaSoundManager.play("punch")
+                applyOfflineAttack(currentRoom, bot, "punch")
+              }
+            } else if (nowMs > bot.actionUntil) {
+              bot.action = "block"
+            }
+          }
+        }
+      }
+
+      ctrl.syncAndRender(currentRoom.players, myId, dt)
+      } catch {}
+    }
+
+    raf = requestAnimationFrame(loop)
+    return () => cancelAnimationFrame(raf)
+  }, [applyOfflineAttack, finishOfflineMatch, isOffline, keyBindings, postRoomAction])
+
+  const sendInvite = async (opts: { recipientIds?: string[]; broadcastAll?: boolean }) => {
+    const res = await postRoomAction("invite", {
+      senderId: user.id,
+      senderName: user.name,
+      ...opts,
+    })
+    if (res?.success) {
+      if (opts.recipientIds) {
+        setInvitedIds((prev) => {
+          const next = new Set(prev)
+          opts.recipientIds?.forEach((id) => next.add(id))
+          return next
+        })
+      }
+      setInviteStatus(`Sent ${res.sentCount} invite notification(s)!`)
+      setTimeout(() => setInviteStatus(null), 3000)
+    }
+  }
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement && wrapperRef.current) await wrapperRef.current.requestFullscreen()
+      else if (document.fullscreenElement) await document.exitFullscreen()
+    } catch {}
+  }
+
+  const toggleRotateMode = async () => {
+    const next = !isRotateMode
+    setIsRotateMode(next)
+    try {
+      if (next) {
+        if (!document.fullscreenElement && wrapperRef.current?.requestFullscreen) {
+          await wrapperRef.current.requestFullscreen().catch(() => {})
+        }
+        await (screen.orientation as any)?.lock?.("landscape").catch(() => {})
+      } else {
+        try {
+          ;(screen.orientation as any)?.unlock?.()
+        } catch {}
+        if (document.fullscreenElement && document.exitFullscreen) {
+          await document.exitFullscreen().catch(() => {})
+        }
+      }
+    } catch {}
+    setTimeout(() => sceneCtrlRef.current?.forceResize(), 160)
+  }
+
+  const toggleMute = () => {
+    const next = !isMuted
+    setIsMuted(next)
+    arenaSoundManager.updateSettings({ muted: next })
+  }
+
+  const me = room?.players.find((p) => p.playerId === localPlayerId)
+  const isHost = Boolean(room && localPlayerId && room.hostPlayerId === localPlayerId)
+  const inviteUrl =
+    room?.inviteLink ||
+    (typeof window !== "undefined" && room
+      ? `${window.location.origin}/?step=arena&tab=arena-3d&roomCode=${room.roomCode}&roomId=${room.roomId}&isPublic=${!room.isPrivate}`
+      : "")
+
+  return (
+    <div
+      ref={wrapperRef}
+      className={
+        isRotateMode || isFullscreen
+          ? "fixed inset-0 z-50 w-screen h-[100dvh] overflow-hidden bg-slate-950 shadow-2xl"
+          : "relative w-full h-[calc(100dvh-96px)] min-h-[300px] sm:min-h-[460px] max-h-[820px] rounded-2xl overflow-hidden border-2 border-indigo-500/30 bg-slate-950 shadow-2xl"
+      }
+    >
+      {/* Three.js Canvas Host */}
+      <div ref={canvasHostRef} className="absolute inset-0" />
+
+      {/* Error State */}
+      {errorMsg && (
+        <div className="absolute inset-0 z-40 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-zinc-950 border border-rose-500/40 rounded-3xl p-6 max-w-md w-full text-center space-y-4">
+            <h3 className="text-lg font-black text-rose-400">Arena Room Notice</h3>
+            <p className="text-xs text-white/75">{errorMsg}</p>
+            <div className="flex flex-wrap gap-2 justify-center">
+              <Button onClick={() => onExit(false)} variant="destructive" className="text-xs font-bold">
+                Back to Menu
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Waiting Lobby Overlay (Online Multiplayer with Host Rules, Team Switch, Voice & Student Invites) */}
+      {room && room.status === "waiting" && !errorMsg && (
+        <div className="absolute inset-0 z-30 bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-slate-950/95 border-2 border-indigo-500/40 rounded-3xl p-4 sm:p-6 max-w-3xl w-full space-y-4 shadow-2xl my-auto">
+            {/* Header + Active Room ID / Code / Invite Link */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/10">
+              <div>
+                <div className="flex flex-wrap items-center gap-2 mb-1">
+                  <Badge className="bg-indigo-500/20 text-indigo-300 border-indigo-500/40 text-[10px] font-black">
+                    {room.isPrivate ? "PRIVATE ROOM" : "PUBLIC ROOM"}
+                  </Badge>
+                  <Badge className="bg-cyan-500/20 text-cyan-300 border-cyan-500/40 text-[10px] font-black uppercase">
+                    {room.rules?.teamMode === "team" ? "TEAM ALPHA vs BETA" : "FREE-FOR-ALL"}
+                  </Badge>
+                  <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-500/40 text-[10px] font-black uppercase">
+                    {room.rules?.difficulty} • {room.rules?.matchDurationSeconds}s
+                  </Badge>
+                </div>
+                <h3 className="text-lg sm:text-xl font-black text-white">
+                  Active Room Lobby ({room.players.length}/{room.maxPlayers} Fighters)
+                </h3>
+                <p className="text-[11px] text-white/55 font-mono">Room ID: {room.roomId}</p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Arena3DVoiceBar
+                  roomId={room.roomId}
+                  team={me?.team || "solo"}
+                  teamMode={room.rules?.teamMode}
+                  user={user}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(room.roomCode)
+                    setCopiedCode(true)
+                    setTimeout(() => setCopiedCode(false), 1800)
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-white/5 border border-white/15 text-xs font-mono font-black text-cyan-300 flex items-center gap-1.5 hover:bg-white/10"
+                >
+                  {room.roomCode}
+                  {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(inviteUrl)
+                    setCopiedLink(true)
+                    setTimeout(() => setCopiedLink(false), 1800)
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-400/40 text-xs font-bold text-cyan-200 flex items-center gap-1.5 hover:bg-cyan-500/25"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  {copiedLink ? "Link Copied!" : "Copy Invite Link"}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Left: Players & Team Assignment */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between text-xs font-bold text-white/75">
+                  <span>Fighters in Room</span>
+                  {room.rules?.teamMode === "team" && !isSpectator && (
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() => postRoomAction("switch_team", { team: "alpha" })}
+                        className={`px-2 py-0.5 rounded text-[10px] font-black border ${
+                          me?.team === "alpha" ? "bg-blue-600 border-blue-400 text-white" : "bg-white/5 border-white/15 text-white/60"
+                        }`}
+                      >
+                        Team Alpha
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => postRoomAction("switch_team", { team: "beta" })}
+                        className={`px-2 py-0.5 rounded text-[10px] font-black border ${
+                          me?.team === "beta" ? "bg-rose-600 border-rose-400 text-white" : "bg-white/5 border-white/15 text-white/60"
+                        }`}
+                      >
+                        Team Beta
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                  {room.players.map((p) => (
+                    <div key={p.playerId} className="flex items-center justify-between p-2.5 rounded-xl bg-white/5 border border-white/10">
+                      <div className="flex items-center gap-2">
+                        <div className="w-7 h-7 rounded-lg bg-indigo-600/40 border border-indigo-400/40 flex items-center justify-center font-black text-white text-xs">
+                          {p.name[0]}
+                        </div>
+                        <div>
+                          <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                            {p.name}
+                            {p.playerId === room.hostPlayerId && <Crown className="w-3 h-3 text-amber-400" />}
+                            {room.rules?.teamMode === "team" && (
+                              <Badge className={`text-[9px] border-none ${p.team === "alpha" ? "bg-blue-500/25 text-blue-300" : "bg-rose-500/25 text-rose-300"}`}>
+                                {p.team === "alpha" ? "ALPHA" : "BETA"}
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-white/50">
+                            {CHARACTERS_3D.find((c) => c.id === p.characterId)?.name || p.characterId}
+                          </div>
+                        </div>
+                      </div>
+                      <Badge className={p.ready ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40 text-[10px]" : "bg-amber-500/15 text-amber-300 border-amber-500/30 text-[10px]"}>
+                        {p.ready ? "READY" : "WAITING"}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+
+                {isHost && room.rules?.allowBots && room.players.length < room.maxPlayers && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => postRoomAction("add_bot")}
+                    className="w-full h-8 text-xs font-bold border-purple-500/40 text-purple-300 bg-purple-500/10 hover:bg-purple-500/20 gap-1.5"
+                  >
+                    <Bot className="w-3.5 h-3.5" /> + Add AI Fighter
+                  </Button>
+                )}
+              </div>
+
+              {/* Right: Host Rule Tweaks & Send Student Invites */}
+              <div className="space-y-3">
+                {isHost && (
+                  <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-2 text-[11px]">
+                    <div className="font-black text-white/80 uppercase tracking-wider">Host Rules &amp; Timing</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-0.5 text-white/60">
+                        <span>Mode</span>
+                        <select
+                          value={room.rules?.teamMode || "ffa"}
+                          onChange={(e) => postRoomAction("update_rules", { rules: { teamMode: e.target.value } })}
+                          className="w-full bg-black/70 border border-white/20 rounded-lg px-2 py-1 text-white"
+                        >
+                          <option value="ffa">Free-For-All</option>
+                          <option value="team">Team (Alpha vs Beta)</option>
+                        </select>
+                      </label>
+                      <label className="space-y-0.5 text-white/60">
+                        <span>Level</span>
+                        <select
+                          value={room.rules?.difficulty || "intermediate"}
+                          onChange={(e) => postRoomAction("update_rules", { rules: { difficulty: e.target.value } })}
+                          className="w-full bg-black/70 border border-white/20 rounded-lg px-2 py-1 text-white"
+                        >
+                          <option value="beginner">Beginner</option>
+                          <option value="intermediate">Intermediate</option>
+                          <option value="advanced">Advanced</option>
+                          <option value="expert">Expert</option>
+                          <option value="master">Master</option>
+                          <option value="grandmaster">Grandmaster</option>
+                        </select>
+                      </label>
+                      <label className="space-y-0.5 text-white/60">
+                        <span>Match Time</span>
+                        <select
+                          value={room.rules?.matchDurationSeconds || 180}
+                          onChange={(e) => postRoomAction("update_rules", { rules: { matchDurationSeconds: Number(e.target.value) } })}
+                          className="w-full bg-black/70 border border-white/20 rounded-lg px-2 py-1 text-white"
+                        >
+                          <option value={60}>60s Blitz</option>
+                          <option value={120}>120s Standard</option>
+                          <option value={180}>180s Classic</option>
+                          <option value={300}>300s Pro</option>
+                        </select>
+                      </label>
+                      <label className="space-y-0.5 text-white/60">
+                        <span>Countdown</span>
+                        <select
+                          value={room.rules?.countdownSeconds || 10}
+                          onChange={(e) => postRoomAction("update_rules", { rules: { countdownSeconds: Number(e.target.value) } })}
+                          className="w-full bg-black/70 border border-white/20 rounded-lg px-2 py-1 text-white"
+                        >
+                          <option value={3}>3 sec</option>
+                          <option value={5}>5 sec</option>
+                          <option value={10}>10 sec</option>
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {/* Send Invite Notification to Students */}
+                <div className="p-3 rounded-xl bg-white/5 border border-white/10 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-black text-white/80 uppercase tracking-wider flex items-center gap-1">
+                      <Users className="w-3.5 h-3.5 text-cyan-400" /> Invite Students
+                    </span>
+                    <Button
+                      size="sm"
+                      onClick={() => sendInvite({ broadcastAll: true })}
+                      className="h-6 px-2 text-[10px] font-black bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg gap-1"
+                    >
+                      <Send className="w-3 h-3" /> Invite All
+                    </Button>
+                  </div>
+
+                  {inviteStatus && <div className="text-[11px] text-emerald-400 font-bold">{inviteStatus}</div>}
+
+                  <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
+                    {students.length === 0 ? (
+                      <p className="text-[11px] text-white/45">Share the room code or invite link above for friends to join.</p>
+                    ) : (
+                      students.slice(0, 8).map((s) => (
+                        <div key={s.id} className="flex items-center justify-between text-xs py-1 px-2 rounded-lg bg-black/40">
+                          <span className="text-white/85 truncate max-w-[140px]">{s.name}</span>
+                          <button
+                            type="button"
+                            disabled={invitedIds.has(s.id)}
+                            onClick={() => sendInvite({ recipientIds: [s.id] })}
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              invitedIds.has(s.id)
+                                ? "bg-emerald-500/20 text-emerald-300"
+                                : "bg-indigo-600 hover:bg-indigo-500 text-white"
+                            }`}
+                          >
+                            {invitedIds.has(s.id) ? "Invited" : "Send Invite"}
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2.5 pt-1">
+              {!isSpectator && (
+                <Button
+                  onClick={() => postRoomAction("ready", { ready: !me?.ready })}
+                  className={`flex-1 font-black rounded-xl ${
+                    me?.ready ? "bg-amber-600 hover:bg-amber-500" : "bg-emerald-600 hover:bg-emerald-500"
+                  } text-white`}
+                >
+                  {me?.ready ? "Cancel Ready" : "Ready to Fight"}
+                </Button>
+              )}
+              {isHost && room.players.length >= 2 && (
+                <Button
+                  onClick={() => postRoomAction("force_start")}
+                  className="flex-1 bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white font-black rounded-xl gap-1.5"
+                >
+                  <Play className="w-4 h-4 fill-current" /> Start Countdown
+                </Button>
+              )}
+              <Button onClick={() => onExit(false)} variant="outline" className="border-white/20 text-white rounded-xl font-bold">
+                <LogOut className="w-4 h-4 mr-1.5" /> Leave
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Live HUD + Full-Duplex Voice Bar during Countdown & Active Match */}
+      {room && (room.status === "countdown" || room.status === "active") && (
+        <>
+          <Arena3DHud
+            room={room}
+            localPlayerId={localPlayerId}
+            isSpectator={isSpectator}
+            damageEvents={damageEvents}
+            killFeed={killFeed}
+            isPaused={isPaused}
+            isMuted={isMuted}
+            isFullscreen={isFullscreen}
+            isRotateMode={isRotateMode}
+            isLandscapeCompact={isLandscapeCompact}
+            showConsolePad={showConsolePad}
+            onToggleConsolePad={() => setShowConsolePad((v) => !v)}
+            onTogglePause={() => setIsPaused((p) => !p)}
+            onToggleMute={toggleMute}
+            onToggleFullscreen={toggleFullscreen}
+            onToggleRotateMode={toggleRotateMode}
+            onLeaveMatch={() => onExit(false)}
+          />
+
+          {/* Full-Duplex Multicast Voice Bar (top-center-right) */}
+          {!isOffline && (
+            <div className={`absolute right-2.5 sm:right-4 z-20 ${isLandscapeCompact ? "top-10" : "top-12"}`}>
+              <Arena3DVoiceBar
+                roomId={room.roomId}
+                team={me?.team || "solo"}
+                teamMode={room.rules?.teamMode}
+                user={user}
+              />
+            </div>
+          )}
+
+          {/* Console Control & Fight Buttons */}
+          {showConsolePad && !isSpectator && !me?.eliminated && !isPaused && (
+            <TouchControlsOverlay
+              onMoveVector={(dx, dz, sprinting) => {
+                touchMoveRef.current = { dx, dz, sprinting }
+              }}
+              onPunch={() => triggerAttack("punch")}
+              onKick={() => triggerAttack("kick")}
+              onSpecial={() => triggerAttack("special")}
+              onJump={triggerJump}
+              onDodge={triggerDodge}
+              onBlockChange={(blocking) => {
+                localPhysRef.current.isBlocking = blocking
+                if (blocking) arenaSoundManager.play("block")
+              }}
+              onResetCamera={() => sceneCtrlRef.current?.resetCamera()}
+              energy={me?.energy ?? 0}
+              isBlocking={Boolean(me?.isBlocking)}
+              isLandscapeCompact={isLandscapeCompact}
+              disabled={room.status !== "active"}
+            />
+          )}
+        </>
+      )}
+
+      {/* Match Result System: Winner + Top 3 Podium + All Players Scoreboard */}
+      {matchResult && (
+        <div className="absolute inset-0 z-40 bg-black/90 backdrop-blur-md flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+          <div className="bg-slate-950 border-2 border-amber-500/40 rounded-3xl p-5 sm:p-7 max-w-2xl w-full space-y-5 shadow-2xl animate-in zoom-in-95 my-auto">
+            <div className="text-center space-y-2">
+              <div className="w-14 h-14 rounded-2xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center mx-auto text-amber-400">
+                {matchResult.isDraw ? <Shield className="w-7 h-7" /> : <Trophy className="w-7 h-7" />}
+              </div>
+              <Badge className="bg-indigo-500/20 text-indigo-300 border-indigo-400/30 text-[10px] uppercase font-black">
+                {matchResult.teamMode === "team" ? "TEAM BATTLE • " : ""}
+                {matchResult.reason.replace(/_/g, " ")} • {matchResult.durationSeconds}s
+              </Badge>
+              <h2 className="text-2xl sm:text-3xl font-black text-white">
+                {matchResult.isDraw ? "MATCH DRAW!" : `${matchResult.winnerName} WINS!`}
+              </h2>
+            </div>
+
+            {/* TOP 3 PODIUM */}
+            <div className="space-y-2">
+              <div className="text-xs font-black uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                <Medal className="w-4 h-4" /> Top 3 Champions
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                {matchResult.rankings.slice(0, 3).map((r, idx) => {
+                  const medalColors = [
+                    "border-amber-400/60 bg-amber-500/15 text-amber-300",
+                    "border-slate-300/50 bg-slate-400/10 text-slate-200",
+                    "border-orange-500/50 bg-orange-500/10 text-orange-300",
+                  ]
+                  return (
+                    <div key={r.playerId} className={`p-3 rounded-2xl border-2 text-center space-y-1 ${medalColors[idx]}`}>
+                      <div className="text-xs font-black">
+                        {idx === 0 ? "🥇 #1 WINNER" : idx === 1 ? "🥈 #2 RUNNER-UP" : "🥉 #3 THIRD"}
+                      </div>
+                      <div className="font-black text-white text-sm truncate">{r.name}</div>
+                      {r.team && r.team !== "solo" && (
+                        <Badge className="text-[9px] uppercase border-none bg-white/10 text-white">{r.team}</Badge>
+                      )}
+                      <div className="text-xs font-mono font-bold text-cyan-300">{r.score ?? 0} PTS</div>
+                      <div className="text-[10px] text-white/65">
+                        {r.kills} Kills • {r.damageDealt} DMG • {Math.ceil(r.hpRemaining)} HP
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+
+            {/* ALL PLAYERS SCOREBOARD */}
+            <div className="space-y-2">
+              <div className="text-xs font-black uppercase tracking-wider text-white/70">All Players Scoreboard</div>
+              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                {matchResult.rankings.map((r) => (
+                  <div
+                    key={r.playerId}
+                    className={`flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border text-xs ${
+                      r.playerId === localPlayerId ? "bg-indigo-500/15 border-indigo-400/50" : "bg-white/5 border-white/10"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span className="w-7 h-7 rounded-lg bg-black/50 border border-white/15 flex items-center justify-center font-black text-amber-300">
+                        #{r.placement}
+                      </span>
+                      <div>
+                        <div className="font-black text-white flex items-center gap-1.5">
+                          {r.placement === 1 && !matchResult.isDraw && <Crown className="w-3.5 h-3.5 text-amber-400" />}
+                          {r.name}
+                          {r.team && r.team !== "solo" && (
+                            <span className="text-[10px] uppercase text-cyan-300">[{r.team}]</span>
+                          )}
+                          {r.eliminated && <Skull className="w-3.5 h-3.5 text-rose-400" />}
+                        </div>
+                        <div className="text-[11px] text-white/55">
+                          Score: <strong className="text-cyan-300">{r.score ?? 0}</strong> • Kills: {r.kills} • DMG: {r.damageDealt} • HP: {Math.ceil(r.hpRemaining)}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-right font-bold">
+                      <div className="text-emerald-400">+{r.xpGained} XP</div>
+                      <div className="text-amber-400">+{r.coinsGained} Coins</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              {isOffline && (
+                <Button onClick={initOfflineRoom} className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white font-black rounded-xl gap-1.5">
+                  <RotateCcw className="w-4 h-4" /> Rematch AI
+                </Button>
+              )}
+              <Button onClick={() => onExit(true)} className="flex-1 bg-indigo-600 hover:bg-indigo-500 text-white font-black rounded-xl">
+                Return to 3D Arena Menu
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

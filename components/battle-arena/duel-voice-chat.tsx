@@ -71,7 +71,7 @@ export function DuelVoiceChat({
   const [connectionStatus, setConnectionStatus] = useState<
     "idle" | "connecting" | "connected" | "error"
   >("idle")
-  const [protocolMode, setProtocolMode] = useState<"http2" | "webrtc" | "duplex">("duplex")
+  const [protocolMode, setProtocolMode] = useState<"grpc" | "webrtc">("grpc")
   const [audioLevel, setAudioLevel] = useState(0)
   const [opponentSpeaking, setOpponentSpeaking] = useState(false)
   const [opponentConnected, setOpponentConnected] = useState(false)
@@ -81,7 +81,7 @@ export function DuelVoiceChat({
     `peer-${user?.id || "user"}-${Math.random().toString(36).substring(2, 7)}`
   )
   const localStreamRef = useRef<MediaStream | null>(null)
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const eventSourceRef = useRef<EventSource | null>(null)
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map())
   const remoteAudiosRef = useRef<Map<string, HTMLAudioElement>>(new Map())
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map())
@@ -90,12 +90,7 @@ export function DuelVoiceChat({
   const audioCtxRef = useRef<AudioContext | null>(null)
   const analyserRef = useRef<AnalyserNode | null>(null)
   const animFrameRef = useRef<number | null>(null)
-  const pollTimerRef = useRef<any>(null)
-  const httpStreamTimerRef = useRef<any>(null)
-  const lastChunkTimestampRef = useRef<number>(0)
   const hasOpponentStreamRef = useRef<boolean>(false)
-  const audioQueueRef = useRef<string[]>([])
-  const isPlayingQueueRef = useRef<boolean>(false)
 
   // Bot speech simulation tracker for single-player practice 1v1
   const userSpeechStartTimeRef = useRef<number>(0)
@@ -187,47 +182,10 @@ export function DuelVoiceChat({
     } catch (_) {}
   }
 
-  // Play an incoming audio chunk via Web Audio or HTML5 Audio
-  const playAudioChunk = async (base64Data: string) => {
-    if (isDeafened) return
-    try {
-      const audio = new Audio(`data:audio/webm;codecs=opus;base64,${base64Data}`)
-      audio.volume = 1.0
-      setOpponentSpeaking(true)
-      audio.onended = () => {
-        setOpponentSpeaking(false)
-      }
-      audio.onerror = () => {
-        setOpponentSpeaking(false)
-      }
-      await audio.play().catch(() => {
-        // Fallback to Web Audio Context decoder
-        try {
-          const binaryStr = atob(base64Data)
-          const bytes = new Uint8Array(binaryStr.length)
-          for (let i = 0; i < binaryStr.length; i++) {
-            bytes[i] = binaryStr.charCodeAt(i)
-          }
-          const ctx = getOrCreateAudioContext()
-          if (ctx) {
-            ctx.decodeAudioData(bytes.buffer.slice(0), (buf) => {
-              const src = ctx.createBufferSource()
-              src.buffer = buf
-              src.connect(ctx.destination)
-              src.start(0)
-              setOpponentSpeaking(true)
-              src.onended = () => setOpponentSpeaking(false)
-            })
-          }
-        } catch (_) {}
-      })
-    } catch (_) {}
-  }
-
-  // Send signaling messages for WebRTC (fixed payload format matching server)
+  // Send signaling messages for WebRTC via gRPC Gateway
   const sendSignal = async (type: string, data: any) => {
     try {
-      await fetch("/api/arena/voice-signaling", {
+      await fetch("/api/arena/voice-grpc", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -287,6 +245,7 @@ export function DuelVoiceChat({
       audio.srcObject = e.streams[0]
       audio.muted = isDeafened
       audio.play().catch(() => {})
+      hasOpponentStreamRef.current = true
       setOpponentConnected(true)
       setConnectionStatus("connected")
       setProtocolMode("webrtc")
@@ -294,6 +253,7 @@ export function DuelVoiceChat({
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "connected") {
+        hasOpponentStreamRef.current = true
         setOpponentConnected(true)
         setConnectionStatus("connected")
         setProtocolMode("webrtc")
@@ -301,7 +261,7 @@ export function DuelVoiceChat({
         pc.connectionState === "disconnected" ||
         pc.connectionState === "failed"
       ) {
-        setProtocolMode("http2") // Seamless fallback to Full-Duplex HTTP/2
+        setProtocolMode("grpc")
       }
     }
 
@@ -309,7 +269,7 @@ export function DuelVoiceChat({
     return pc
   }
 
-  // Start Full-Duplex Voice Session
+  // Start gRPC-signaled WebRTC Voice Session
   const startVoice = useCallback(async () => {
     setConnectionStatus("connecting")
     setErrorMessage(null)
@@ -335,100 +295,8 @@ export function DuelVoiceChat({
       localStreamRef.current = stream
       setupAudioAnalyzer(stream)
 
-      // =========================================================================
-      // 1. Full-Duplex HTTP/2 Audio Pipeline (MediaRecorder chunk transmitter)
-      // =========================================================================
-      try {
-        const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-          ? "audio/webm;codecs=opus"
-          : MediaRecorder.isTypeSupported("audio/webm")
-          ? "audio/webm"
-          : MediaRecorder.isTypeSupported("audio/ogg;codecs=opus")
-          ? "audio/ogg;codecs=opus"
-          : ""
-
-        const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
-        mediaRecorderRef.current = recorder
-
-        recorder.ondataavailable = async (e) => {
-          if (e.data && e.data.size > 0 && !isMuted) {
-            const reader = new FileReader()
-            reader.onloadend = async () => {
-              const base64 = (reader.result as string)?.split(",")?.[1]
-              if (base64) {
-                try {
-                  await fetch("/api/arena/voice-stream", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      roomId,
-                      peerId: myPeerIdRef.current,
-                      userId: user?.id,
-                      userName: user?.name,
-                      data: base64,
-                      isSpeaking: audioLevel > 5,
-                      volume: audioLevel,
-                      timestamp: Date.now(),
-                    }),
-                  })
-                } catch (_) {}
-              }
-            }
-            reader.readAsDataURL(e.data)
-          }
-        }
-
-        // Emit slice every 220ms for low-latency streaming
-        recorder.start(220)
-      } catch (recErr) {
-        console.warn("[DuelVoice] MediaRecorder init fallback:", recErr)
-      }
-
-      // =========================================================================
-      // 2. HTTP/2 Full-Duplex Receiver & Polling Loop
-      // =========================================================================
-      clearInterval(httpStreamTimerRef.current)
-      httpStreamTimerRef.current = setInterval(async () => {
-        try {
-          const res = await fetch(
-            `/api/arena/voice-stream?roomId=${encodeURIComponent(roomId)}&peerId=${encodeURIComponent(
-              myPeerIdRef.current
-            )}&since=${lastChunkTimestampRef.current}`
-          )
-          const data = await res.json()
-          if (!data.success) return
-
-          if (data.timestamp) {
-            lastChunkTimestampRef.current = data.timestamp
-          }
-
-          if (data.peers && data.peers.length > 0) {
-            hasOpponentStreamRef.current = true
-            setOpponentConnected(true)
-            const activeOpp = data.peers[0]
-            if (activeOpp?.isSpeaking) {
-              setOpponentSpeaking(true)
-            } else {
-              setOpponentSpeaking(false)
-            }
-          }
-
-          if (data.chunks && data.chunks.length > 0) {
-            hasOpponentStreamRef.current = true
-            setOpponentConnected(true)
-            for (const chunk of data.chunks) {
-              if (chunk.data) {
-                playAudioChunk(chunk.data)
-              }
-            }
-          }
-        } catch (_) {}
-      }, 200)
-
-      // =========================================================================
-      // 3. WebRTC P2P Signaling Registration & Fast Handshake
-      // =========================================================================
-      await fetch("/api/arena/voice-signaling", {
+      // 1. Register peer in gRPC Voice Room
+      const joinRes = await fetch("/api/arena/voice-grpc", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -439,82 +307,117 @@ export function DuelVoiceChat({
           name: user?.name || "Student",
           avatar: user?.avatar || "",
           rank: user?.arenaRank || "Bronze",
+          isMuted: false,
         }),
       })
+      const joinData = await joinRes.json().catch(() => null)
 
       setIsJoined(true)
       setConnectionStatus("connected")
+      setProtocolMode("grpc")
 
-      // WebRTC Signal Polling Loop
-      clearInterval(pollTimerRef.current)
-      pollTimerRef.current = setInterval(async () => {
+      // 2. Open gRPC Server-Streaming SSE channel for real-time WebRTC signaling
+      eventSourceRef.current?.close()
+      const es = new EventSource(
+        `/api/arena/voice-grpc?action=stream&roomId=${encodeURIComponent(roomId)}&peerId=${encodeURIComponent(myPeerIdRef.current)}`
+      )
+      eventSourceRef.current = es
+
+      es.addEventListener("peers_snapshot", (e: MessageEvent) => {
         try {
-          const res = await fetch(
-            `/api/arena/voice-signaling?action=poll&peerId=${encodeURIComponent(
-              myPeerIdRef.current
-            )}&roomId=${encodeURIComponent(roomId)}`
-          )
-          const data = await res.json()
-          if (!data.success) return
-
-          // Update opponent presence
-          if (data.peers && data.peers.length > 0) {
+          const data = JSON.parse(e.data)
+          if (Array.isArray(data.peers) && data.peers.length > 0) {
             setOpponentConnected(true)
-            const opp = data.peers[0]
-            if (opp?.isSpeaking) setOpponentSpeaking(true)
-
-            // Initiate WebRTC offer deterministically (lexicographically higher peerId offers)
-            for (const peer of data.peers) {
-              if (myPeerIdRef.current > peer.id && !peerConnectionsRef.current.has(peer.id)) {
-                const pc = getOrCreatePeerConnection(peer.id)
-                const offer = await pc.createOffer()
-                await pc.setLocalDescription(offer)
-                sendSignal("offer", {
-                  targetId: peer.id,
-                  fromId: myPeerIdRef.current,
-                  sdp: offer,
-                })
-              }
-            }
           }
+        } catch {}
+      })
 
-          // Process incoming WebRTC signals
-          if (data.signals && data.signals.length > 0) {
-            for (const sig of data.signals) {
-              const { fromId, type, payload } = sig
-              const pc = getOrCreatePeerConnection(fromId)
+      es.addEventListener("peer_joined", () => {
+        setOpponentConnected(true)
+      })
 
-              const sdpData = payload?.sdp || payload
-              const candidateData = payload?.candidate || payload
+      es.addEventListener("peer_left", (e: MessageEvent) => {
+        try {
+          const { peerId } = JSON.parse(e.data)
+          if (peerId && peerConnectionsRef.current.has(peerId)) {
+            peerConnectionsRef.current.get(peerId)?.close()
+            peerConnectionsRef.current.delete(peerId)
+          }
+          if (peerId && remoteAudiosRef.current.has(peerId)) {
+            const a = remoteAudiosRef.current.get(peerId)!
+            a.pause()
+            a.srcObject = null
+            remoteAudiosRef.current.delete(peerId)
+          }
+          if (peerConnectionsRef.current.size === 0) {
+            hasOpponentStreamRef.current = false
+            setOpponentConnected(false)
+            setOpponentSpeaking(false)
+          }
+        } catch {}
+      })
 
-              if (type === "offer" && sdpData) {
-                await pc.setRemoteDescription(new RTCSessionDescription(sdpData))
-                await flushCandidates(fromId, pc)
-                const answer = await pc.createAnswer()
-                await pc.setLocalDescription(answer)
-                sendSignal("answer", {
-                  targetId: fromId,
-                  fromId: myPeerIdRef.current,
-                  sdp: answer,
-                })
-              } else if (type === "answer" && sdpData) {
-                await pc.setRemoteDescription(new RTCSessionDescription(sdpData))
-                await flushCandidates(fromId, pc)
-              } else if (type === "candidate" && candidateData) {
-                if (pc.remoteDescription) {
-                  try {
-                    await pc.addIceCandidate(new RTCIceCandidate(candidateData))
-                  } catch (_) {}
-                } else {
-                  const list = pendingCandidatesRef.current.get(fromId) || []
-                  list.push(candidateData)
-                  pendingCandidatesRef.current.set(fromId, list)
-                }
-              }
+      es.addEventListener("peer_state", (e: MessageEvent) => {
+        try {
+          const { peer } = JSON.parse(e.data)
+          if (peer) {
+            setOpponentSpeaking(Boolean(peer.isSpeaking))
+          }
+        } catch {}
+      })
+
+      es.addEventListener("signal", async (e: MessageEvent) => {
+        try {
+          const sig = JSON.parse(e.data)
+          const { fromId, type, payload } = sig
+          const pc = getOrCreatePeerConnection(fromId)
+
+          const sdpData = payload?.sdp || payload
+          const candidateData = payload?.candidate || payload
+
+          if (type === "offer" && sdpData) {
+            await pc.setRemoteDescription(new RTCSessionDescription(sdpData))
+            await flushCandidates(fromId, pc)
+            const answer = await pc.createAnswer()
+            await pc.setLocalDescription(answer)
+            await sendSignal("answer", {
+              targetId: fromId,
+              fromId: myPeerIdRef.current,
+              sdp: answer,
+            })
+          } else if (type === "answer" && sdpData) {
+            await pc.setRemoteDescription(new RTCSessionDescription(sdpData))
+            await flushCandidates(fromId, pc)
+          } else if (type === "candidate" && candidateData) {
+            if (pc.remoteDescription) {
+              try {
+                await pc.addIceCandidate(new RTCIceCandidate(candidateData))
+              } catch (_) {}
+            } else {
+              const list = pendingCandidatesRef.current.get(fromId) || []
+              list.push(candidateData)
+              pendingCandidatesRef.current.set(fromId, list)
             }
           }
         } catch (_) {}
-      }, 800)
+      })
+
+      // 3. Initiate WebRTC offers to existing peers returned by gRPC JoinRoom
+      if (joinData?.success && Array.isArray(joinData.peers) && joinData.peers.length > 0) {
+        setOpponentConnected(true)
+        for (const peer of joinData.peers) {
+          if (!peerConnectionsRef.current.has(peer.id)) {
+            const pc = getOrCreatePeerConnection(peer.id)
+            const offer = await pc.createOffer({ offerToReceiveAudio: true })
+            await pc.setLocalDescription(offer)
+            await sendSignal("offer", {
+              targetId: peer.id,
+              fromId: myPeerIdRef.current,
+              sdp: offer,
+            })
+          }
+        }
+      }
     } catch (err: any) {
       console.error("[DuelVoice] Error accessing microphone:", err)
       setConnectionStatus("error")
@@ -524,20 +427,14 @@ export function DuelVoiceChat({
           : "Could not access microphone hardware."
       )
     }
-  }, [roomId, user, isMuted, isDeafened, audioLevel])
+  }, [roomId, user, isDeafened])
 
   // Stop Voice Session
   const stopVoice = useCallback(async () => {
-    clearInterval(pollTimerRef.current)
-    clearInterval(httpStreamTimerRef.current)
+    eventSourceRef.current?.close()
+    eventSourceRef.current = null
     if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current)
     if (audioCtxRef.current) audioCtxRef.current.close().catch(() => {})
-
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-      try {
-        mediaRecorderRef.current.stop()
-      } catch (_) {}
-    }
 
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => t.stop())
@@ -552,14 +449,17 @@ export function DuelVoiceChat({
       a.srcObject = null
     })
     remoteAudiosRef.current.clear()
+    hasOpponentStreamRef.current = false
 
     try {
-      await fetch("/api/arena/voice-signaling", {
+      await fetch("/api/arena/voice-grpc", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "leave",
+          roomId,
           peerId: myPeerIdRef.current,
+          userId: user?.id || "",
         }),
       })
     } catch (_) {}
@@ -569,7 +469,7 @@ export function DuelVoiceChat({
     setAudioLevel(0)
     setOpponentConnected(false)
     setOpponentSpeaking(false)
-  }, [])
+  }, [roomId, user?.id])
 
   // Toggle Mute
   const toggleMute = () => {
@@ -581,6 +481,16 @@ export function DuelVoiceChat({
         t.enabled = !nextMuted
       })
       setIsMuted(nextMuted)
+      fetch("/api/arena/voice-grpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "peer-state",
+          roomId,
+          peerId: myPeerIdRef.current,
+          isMuted: nextMuted,
+        }),
+      }).catch(() => {})
     }
   }
 
@@ -647,9 +557,9 @@ export function DuelVoiceChat({
           <Badge
             variant="outline"
             className="hidden md:inline-flex text-[9px] px-1.5 py-0 h-4 border-indigo-500/40 text-indigo-300 font-mono"
-            title="Full-Duplex HTTP/2 & WebRTC Audio Engine active"
+            title="gRPC Signaling & WebRTC Audio Engine active"
           >
-            HD DUPLEX
+            {protocolMode === "webrtc" ? "gRPC + WEBRTC" : "gRPC VOICE"}
           </Badge>
         )}
       </div>

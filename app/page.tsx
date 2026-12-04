@@ -8,7 +8,7 @@ import { HomeStudentEngagement } from "@/components/home-student-engagement"
 import { PracticePlatformShowcase } from "@/components/practice-platform-showcase"
 import { PlatformVision } from "@/components/platform-vision"
 import { VisionSlider } from "@/components/vision-slider"
-import { Brain, ChevronLeft, Sparkles, Swords, Code2, GraduationCap, ShieldCheck, HeartHandshake } from "lucide-react"
+import { Brain, ChevronLeft, ExternalLink, Sparkles, Swords, Code2, GraduationCap, ShieldCheck, HeartHandshake } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
@@ -83,6 +83,18 @@ export default function Home() {
             <p className="text-sm sm:text-base text-muted-foreground">
               Extract syllabus topic weights and historical question patterns directly below.
             </p>
+            <div className="mt-5 flex justify-center">
+              <a
+                href="https://quizgenrater.netlify.app/quiz"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-sm font-semibold text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
+              >
+                <Sparkles className="h-4 w-4" />
+                Open Quiz Generator
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </div>
           </div>
 
           <ExamAnalyzer />
@@ -154,6 +166,17 @@ export default function Home() {
                   <button onClick={() => setStep("chat")} className="hover:text-primary transition-colors">
                     Student Discussion Forum
                   </button>
+                </li>
+                <li>
+                  <a
+                    href="https://quizgenrater.netlify.app/quiz"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 hover:text-primary transition-colors"
+                  >
+                    Quiz Generator
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
                 </li>
               </ul>
             </div>

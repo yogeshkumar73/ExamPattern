@@ -44,6 +44,7 @@ import {
   Film,
   Search,
   Lock,
+  ExternalLink,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -459,6 +460,23 @@ const currentIndex = useMemo(
               <span>Home</span>
             </Button>
 
+            <Button
+              asChild
+              variant="ghost"
+              size="sm"
+              className="h-8 px-3 text-xs font-bold gap-1.5 rounded-lg text-cyan-500 hover:text-cyan-400 hover:bg-cyan-500/10"
+            >
+              <a
+                href="https://quizgenrater.netlify.app/quiz"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Quiz Generator</span>
+                <ExternalLink className="h-3 w-3 opacity-70" />
+              </a>
+            </Button>
+
             <Menubar className="border-none bg-transparent shadow-none gap-1">
             {/* AI Services Group */}
             <MenubarMenu>
@@ -487,6 +505,18 @@ const currentIndex = useMemo(
                 </MenubarItem>
                 <MenubarItem onClick={() => setStep("guider")} className="cursor-pointer gap-2 font-bold text-green-500 hover:text-green-600">
                   <Sparkles className="h-4 w-4" /> AI Guider
+                </MenubarItem>
+                <MenubarItem asChild>
+                  <a
+                    href="https://quizgenrater.netlify.app/quiz"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center gap-2 cursor-pointer font-bold text-cyan-500 hover:text-cyan-400"
+                  >
+                    <Sparkles className="h-4 w-4 shrink-0" />
+                    <span className="truncate">Quiz Generator</span>
+                    <ExternalLink className="ml-auto h-3.5 w-3.5 opacity-75" />
+                  </a>
                 </MenubarItem>
                 <MenubarItem onClick={() => setStep("manim")} className="cursor-pointer gap-2 font-bold text-cyan-500 hover:text-cyan-400">
                   <Film className="h-4 w-4 shrink-0" />
@@ -758,6 +788,22 @@ const currentIndex = useMemo(
                       onClick={() => { setStep("guider"); setIsMobileMenuOpen(false); }}
                     >
                       <Sparkles className="h-4 w-4" /> AI Guider Agent
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      className="w-full justify-start gap-3 h-11 text-sm font-bold rounded-xl text-cyan-500 hover:text-cyan-400 hover:bg-cyan-500/10 transition-all"
+                      asChild
+                    >
+                      <a
+                        href="https://quizgenrater.netlify.app/quiz"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => setIsMobileMenuOpen(false)}
+                      >
+                        <Sparkles className="h-4 w-4 shrink-0" />
+                        <span className="truncate">Quiz Generator</span>
+                        <ExternalLink className="ml-auto h-3.5 w-3.5 opacity-75" />
+                      </a>
                     </Button>
                     <Button
                       variant="ghost"

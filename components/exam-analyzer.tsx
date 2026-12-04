@@ -120,16 +120,6 @@ export type AnalysisResult = {
   }
 }
 
-function escapeXml(unsafe: string): string {
-  if (!unsafe) return ""
-  return String(unsafe)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;")
-}
-
 export default function ExamAnalyzer() {
   const { currentStep, setStep, isRegistered, sessionUser, isAdmin } = useNav()
   const [syllabusText, setSyllabusText] = useState<string>("")
@@ -607,93 +597,51 @@ export default function ExamAnalyzer() {
 
     setIsProcessing(true)
     setError(null)
-    setAnalysisProgress({ step: "Packaging document vectors via SOAP 1.2 Envelope over HTTP/2...", percent: 20 })
+    setAnalysisProgress({ step: "Dispatching syllabus & papers to FastAPI Pattern Engine...", percent: 25 })
 
     try {
-      // 1. First attempt high-speed SOAP API route with HTTP/2 Webhook
-      const soapPayload = `<?xml version="1.0" encoding="utf-8"?>
-<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:aura="http://aura.study.ai/schema/exam-v1">
-  <soapenv:Header>
-    <aura:WebhookUrl>/api/webhooks/analysis</aura:WebhookUrl>
-    <aura:Protocol>SOAP_1_2_FAST_RPC</aura:Protocol>
-  </soapenv:Header>
-  <soapenv:Body>
-    <aura:AnalyzePaperRequest>
-      <aura:SyllabusText>${escapeXml(syllabusText)}</aura:SyllabusText>
-      <aura:HistoricalPapers>
-        ${papers.map(p => `<aura:Paper year="${p.academicYear}" name="${escapeXml(p.name)}">${escapeXml(p.text)}</aura:Paper>`).join("")}
-      </aura:HistoricalPapers>
-      <aura:TargetYear>${targetYear}</aura:TargetYear>
-      <aura:QuestionCount>${questionCount}</aura:QuestionCount>
-      <aura:Difficulty>${escapeXml(difficulty)}</aura:Difficulty>
-      <aura:PaperFormat>${escapeXml(paperFormat)}</aura:PaperFormat>
-      <aura:OutputTypes>${escapeXml((outputTypes.length > 0 ? outputTypes : ["mcq", "written"]).join(","))}</aura:OutputTypes>
-      <aura:Requirements>${escapeXml(requirements)}</aura:Requirements>
-      <aura:HybridMode>${hybridMode ? "true" : "false"}</aura:HybridMode>
-    </aura:AnalyzePaperRequest>
-  </soapenv:Body>
-</soapenv:Envelope>`
+      setAnalysisProgress({ step: "Running FastAPI statistical extraction & TF-IDF topic mapping...", percent: 60 })
 
-      setAnalysisProgress({ step: "Compressing syllabus via TF-IDF & connecting SOAP HTTP/2 transformer...", percent: 55 })
-
-      const soapResponse = await fetch("/api/soap/exam-analyzer", {
+      const response = await fetch("/api/analyze-paper", {
         method: "POST",
         headers: {
-          "Content-Type": "application/soap+xml; charset=utf-8",
-          "Accept": "application/json",
-          "X-Protocol": "SOAP-1.2-HTTP2"
+          "Content-Type": "application/json",
+          "X-Protocol": "FastAPI-HTTP2"
         },
-        body: soapPayload
-      }).catch(() => null)
+        body: JSON.stringify({
+          text: syllabusText,
+          papers: papers.map(p => ({
+            id: p.id,
+            paperName: p.name,
+            academicYear: p.academicYear,
+            text: p.text
+          })),
+          sampleText: papers[0]?.text || "",
+          webhookUrl: "/api/webhooks/analysis",
+          requirements,
+          options: {
+            targetYear,
+            difficulty,
+            paperFormat,
+            questionCount,
+            outputTypes: outputTypes.length > 0 ? outputTypes : ["mcq", "written"],
+            hybridMode
+          }
+        }),
+      })
 
-      let data: any = null
-      if (soapResponse && soapResponse.ok) {
-        data = await soapResponse.json().catch(() => null)
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({ error: "FastAPI analysis service temporarily busy. Please retry." }))
+        throw new Error(errorData.error || "Analysis pipeline execution failed.")
       }
-
-      // 2. If SOAP route wasn't able to return JSON or failed, fallback to enhanced /api/analyze-paper
-      if (!data || !data.topics || data.topics.length === 0) {
-        setAnalysisProgress({ step: "Engaging HTTP/2 fallback engine & extracting topic hierarchy...", percent: 75 })
-        const response = await fetch("/api/analyze-paper", {
-          method: "POST",
-          headers: { 
-            "Content-Type": "application/json",
-            "X-Protocol": "HTTP/2-Webhook-Active"
-          },
-          body: JSON.stringify({ 
-            text: syllabusText,
-            papers: papers.map(p => ({
-              id: p.id,
-              paperName: p.name,
-              academicYear: p.academicYear,
-              text: p.text
-            })),
-            sampleText: papers[0]?.text || "",
-            requirements,
-            options: { 
-              targetYear,
-              difficulty, 
-              paperFormat,
-              questionCount, 
-              outputTypes,
-              hybridMode 
-            }
-          }),
-        })
-
-        if (!response.ok) {
-          const errorData = await response.json().catch(() => ({ error: "Analysis service temporarily busy. Please retry." }))
-          throw new Error(errorData.error || "Analysis pipeline execution failed.")
-        }
-        data = await response.json()
-      }
+      const data = await response.json()
 
       setAnalysisProgress({ step: "Synthesizing upcoming predicted questions with confidence scoring...", percent: 95 })
       setAnalysisResult(data)
       setProtocolTelemetry({
-        protocol: data.protocol || "SOAP 1.2 / HTTP/2 Webhooks",
+        protocol: data.protocol || "FastAPI / HTTP/2",
         executionTimeMs: data.executionTimeMs || 38,
-        engine: data.engine || "soap-tfidf-transformer",
+        engine: data.engine || "fastapi-pandas-numpy",
         savingsPct: data.tokenOptimization?.savingsPct,
         transformerModel: data.tokenOptimization?.transformerModel
       })
@@ -724,7 +672,7 @@ export default function ExamAnalyzer() {
             <GraduationCap className="w-4 h-4" /> Exam Pattern Analyzer • Blueprint Engine
           </Badge>
           <Badge className="bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 px-3 py-1.5 text-xs font-bold flex items-center gap-1.5">
-            <Zap className="w-3.5 h-3.5 text-emerald-400" /> Fast SOAP API & HTTP/2 Webhooks Active
+            <Zap className="w-3.5 h-3.5 text-emerald-400" /> FastAPI Engine &amp; HTTP/2 Webhooks Active
           </Badge>
         </div>
         <h1 className="text-3xl sm:text-5xl lg:text-7xl font-extrabold tracking-tight mb-4 bg-clip-text text-transparent bg-gradient-to-r from-foreground via-primary to-blue-600">
@@ -1263,7 +1211,7 @@ export default function ExamAnalyzer() {
                   )}
                 </div>
 
-                {/* Real-time SOAP & HTTP/2 Webhook Telemetry */}
+                {/* Real-time FastAPI & HTTP/2 Webhook Telemetry */}
                 {analysisProgress && (
                   <div className="p-3.5 bg-primary/10 border border-primary/30 rounded-xl space-y-2 animate-in fade-in duration-200">
                     <div className="flex justify-between items-center text-[11px] font-bold text-primary">
@@ -1320,9 +1268,9 @@ export default function ExamAnalyzer() {
                         Pattern Blueprint Ready
                         <Badge className="bg-emerald-600 text-white text-xs font-black">
                           {analysisResult.engine === "fastapi-pandas-numpy"
-                            ? "Pandas + NumPy Active"
-                            : analysisResult.engine === "soap-tfidf-transformer"
-                              ? "SOAP + Transformer Active"
+                            ? "FastAPI Pandas + NumPy Active"
+                            : analysisResult.engine === "fastapi-tfidf-transformer"
+                              ? "FastAPI + Transformer Active"
                               : "TF-IDF Statistical Active"}
                         </Badge>
                       </h3>

@@ -10,7 +10,7 @@ import {
   Star, Shield, Globe, Code2, Brain, Calculator, BookOpen, TrendingUp,
   Shuffle, ChevronRight, Lock, Play, Loader2, Flame, Award, Activity,
   FileText, Gauge, Server, BarChart3, Database, Sparkles, Check, Clock, ShieldCheck,
-  Copy, Key, Share2, Palette, GraduationCap
+  Copy, Key, Share2, Palette, GraduationCap, Gamepad2
 } from "lucide-react"
 import { useNav } from "@/hooks/use-nav"
 import { BattleRoom } from "./battle-room"
@@ -23,6 +23,7 @@ import { TournamentBracket } from "./tournament-bracket"
 import { StudentTournaments } from "./student-tournaments"
 import { FriendsPanel } from "./friends-panel"
 import { CustomExamArena } from "./custom-exam-arena"
+import { Arena3DSection } from "./arena-3d/Arena3DSection"
 import { VisitProfileModal } from "./visit-profile-modal"
 import { getStoredSession } from "@/lib/session-storage"
 import type { LiveMatchSummary, MatchmakingResponse, MatchOpponentInfo } from "@/lib/types/matchmaking"
@@ -69,6 +70,7 @@ const GAME_MODES = [
   { id: 'prediction',  label: 'Prediction Game',  icon: TrendingUp,   color: '#ec4899', desc: 'Predict sequences & patterns', gradient: 'from-pink-600 to-rose-500' },
   { id: 'color',       label: 'Color Battle',     icon: Palette,      color: '#f43f5e', desc: 'RGB, Chroma & Harmony Match', gradient: 'from-rose-500 via-purple-500 to-indigo-500' },
   { id: 'study_clash', label: 'Study Clash Room', icon: GraduationCap,color: '#a855f7', desc: 'Custom syllabus & doc team clash', gradient: 'from-purple-600 to-pink-500' },
+  { id: 'arena_3d',    label: '3D Combat Arena',  icon: Gamepad2,     color: '#22d3ee', desc: 'Real-time 3D multiplayer fighter', gradient: 'from-cyan-500 to-indigo-600' },
   { id: 'custom',      label: 'Topic & Doc AI',   icon: FileText,     color: '#06b6d4', desc: 'NumPy & Pandas pattern generation', gradient: 'from-cyan-600 to-blue-500' },
   { id: 'mixed',       label: 'Mixed Mode',       icon: Shuffle,      color: '#f97316', desc: 'Random mix of all modes', gradient: 'from-orange-600 to-red-500' },
 ]
@@ -127,6 +129,7 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
   const [onlineCount, setOnlineCount] = useState(0)
   const [activeTab, setActiveTab] = useState('lobby')
   const [visitingProfileUser, setVisitingProfileUser] = useState<any | null>(null)
+  const [arena3dInvite, setArena3dInvite] = useState<{ roomCode?: string | null; roomId?: string | null } | null>(null)
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -136,6 +139,7 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
         const tId = detail?.tournamentId || params.get('tournamentId')
         const inv = detail?.invite || params.get('invite')
         const rCode = detail?.roomCode || params.get('roomCode')
+        const rId = detail?.roomId || params.get('roomId')
         const duel = params.get('duel')
         const duelId = params.get('duelId')
         const duelMode = params.get('mode')
@@ -143,6 +147,11 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
 
         if (detail?.openChatWith) {
           setActiveTab('friends')
+        } else if (tab === 'arena-3d' || tab === '3d' || rCode?.startsWith('3D-')) {
+          setActiveTab('arena-3d')
+          if (rCode || rId) {
+            setArena3dInvite({ roomCode: rCode, roomId: rId })
+          }
         } else if (tId || inv || tab === 'events' || tab === 'tournament' || rCode?.startsWith('TRN-')) {
           setActiveTab('tournament')
         } else if (tab === 'study-clash' || tab === 'clash' || tab === 'custom-room' || rCode?.startsWith('CLASH-')) {
@@ -997,9 +1006,10 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
       {/* ---- MAIN CONTENT ---- */}
       <div className="p-3 sm:p-4 md:p-6">
         <Tabs value={activeTab} onValueChange={setActiveTab}>
-          <TabsList className={`grid grid-cols-4 sm:grid-cols-5 ${isEffectiveAdmin ? 'md:grid-cols-10' : 'md:grid-cols-9'} h-auto gap-1 p-1 bg-black/40 border border-white/10 rounded-2xl mb-6`}>
+          <TabsList className={`grid grid-cols-4 sm:grid-cols-5 ${isEffectiveAdmin ? 'md:grid-cols-11' : 'md:grid-cols-10'} h-auto gap-1 p-1 bg-black/40 border border-white/10 rounded-2xl mb-6`}>
             {[
               { value: 'lobby',       icon: Swords,       label: 'Battle' },
+              { value: 'arena-3d',    icon: Gamepad2,     label: '3D Arena' },
               { value: 'study-clash', icon: GraduationCap,label: 'Study Clash' },
               ...(isEffectiveAdmin ? [{ value: 'telemetry',   icon: Activity,     label: 'Engine' }] : []),
               { value: 'leaderboard', icon: Trophy,       label: 'Ranks' },
@@ -1042,6 +1052,8 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                           onClick={() => {
                             if (mode.id === 'study_clash') {
                               setActiveTab('study-clash')
+                            } else if (mode.id === 'arena_3d') {
+                              setActiveTab('arena-3d')
                             } else {
                               setSelectedMode(mode.id)
                             }
@@ -1902,6 +1914,18 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
               currentUser={arenaUser}
               onBackToLobby={() => setActiveTab('lobby')}
             />
+          </TabsContent>
+
+          {/* ===== 3D MULTIPLAYER BATTLE ARENA ===== */}
+          <TabsContent value="arena-3d" className="space-y-6 animate-in fade-in duration-300">
+            {arenaUser && (
+              <Arena3DSection
+                user={arenaUser}
+                initialRoomCode={arena3dInvite?.roomCode}
+                initialRoomId={arena3dInvite?.roomId}
+                onOpenVoiceConnect={() => setActiveTab('voice')}
+              />
+            )}
           </TabsContent>
         </Tabs>
       </div>
