@@ -145,6 +145,7 @@ export interface Arena3DRoomSnapshot {
   roomCode: string;
   isPrivate: boolean;
   hostPlayerId: string;
+  hostUserId?: string;
   status: RoomStatus;
   countdownSeconds: number;
   matchTimerSeconds: number;

@@ -108,8 +108,14 @@ const RATE_CONFIGS: Record<RouteCategory, RateConfig> = {
 };
 
 function classifyRoute(pathname: string, method: string): RouteCategory | null {
-  // Exclude file extraction from write rate limits
-  if (pathname === "/api/extract-text") {
+  // Exclude file extraction and real-time voice/3D-arena signaling (high-frequency sync)
+  if (
+    pathname === "/api/extract-text" ||
+    pathname === "/api/arena/voice-fastapi" ||
+    pathname === "/api/arena/voice-grpc" ||
+    pathname === "/api/arena/voice-match" ||
+    pathname === "/api/arena/arena-3d/live"
+  ) {
     return null;
   }
 

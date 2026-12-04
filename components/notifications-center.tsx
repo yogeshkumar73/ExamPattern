@@ -438,35 +438,56 @@ export function NotificationsCenter({
 
     const isTournament = item.title?.toLowerCase().includes("tournament") || actionUrl.includes("tournament") || item.message?.toLowerCase().includes("tournament")
     const isClash = item.title?.toLowerCase().includes("clash") || actionUrl.includes("clash") || item.message?.toLowerCase().includes("clash")
+    const isArena3d = actionUrl.includes("arena-3d") || item.title?.toLowerCase().includes("3d") || item.message?.toLowerCase().includes("3d arena")
 
     // Extract roomCode or tournament invite code from params or message text
-    const codeMatch = item.message?.match(/(CLASH-[A-Za-z0-9]+|TRN-[A-Za-z0-9]+)/i)
+    const codeMatch = item.message?.match(/(3D-[A-Za-z0-9]+|CLASH-[A-Za-z0-9]+|TRN-[A-Za-z0-9]+|PRIV-[A-Za-z0-9]+)/i)
     const extractedCode = params.get('roomCode') || params.get('code') || params.get('invite') || (codeMatch ? codeMatch[1].toUpperCase() : '')
+    const extractedRoomId = params.get('roomId') || ''
 
     // Public room: no password needed. User can directly join.
-    const isPublic = params.get('isPublic') === 'true' || 
-      item.message?.toLowerCase().includes('without password') || 
-      item.message?.toLowerCase().includes('public') || 
+    const isPublic = params.get('isPublic') === 'true' ||
+      item.message?.toLowerCase().includes('without password') ||
+      item.message?.toLowerCase().includes('public') ||
       (!item.message?.toLowerCase().includes('private') && !item.message?.toLowerCase().includes('password'))
 
-    // Private room: password needed. Land in join section and prompt password modal.
-    const isPrivate = !isPublic || 
-      params.get('isPrivate') === 'true' || 
-      item.message?.toLowerCase().includes('private') || 
+    // Private room: password needed unless direct invite link carries roomCode/roomId.
+    const isPrivate = !isPublic ||
+      params.get('isPrivate') === 'true' ||
+      item.message?.toLowerCase().includes('private') ||
       item.message?.toLowerCase().includes('password')
 
-    const targetTab = isTournament ? 'tournament' : (isClash || extractedCode.startsWith('CLASH-')) ? 'study-clash' : (params.get('tab') || 'lobby')
+    const targetTab = (isArena3d || extractedCode.startsWith('3D-'))
+      ? 'arena-3d'
+      : isTournament
+      ? 'tournament'
+      : (isClash || extractedCode.startsWith('CLASH-'))
+      ? 'study-clash'
+      : (params.get('tab') || 'lobby')
 
     if (typeof window !== 'undefined') {
-      const newSearch = `?step=arena&tab=${targetTab}${extractedCode ? `&roomCode=${extractedCode}` : ''}${params.get('tournamentId') ? `&tournamentId=${params.get('tournamentId')}` : ''}${isPublic ? '&isPublic=true' : ''}${isPrivate ? '&isPrivate=true' : ''}`
+      const nextParams = new URLSearchParams(params.toString())
+      nextParams.set('step', 'arena')
+      nextParams.set('tab', targetTab)
+      if (extractedCode) nextParams.set('roomCode', extractedCode)
+      if (extractedRoomId) nextParams.set('roomId', extractedRoomId)
+      if (isPublic) nextParams.set('isPublic', 'true')
+      if (isPrivate && !isPublic) nextParams.set('isPrivate', 'true')
+
+      const newSearch = `?${nextParams.toString()}`
       window.history.pushState({}, '', newSearch)
       window.dispatchEvent(new CustomEvent('arena-navigate', {
         detail: {
           actionUrl,
           tab: targetTab,
-          tournamentId: params.get('tournamentId'),
-          invite: extractedCode || params.get('invite'),
-          roomCode: extractedCode,
+          tournamentId: params.get('tournamentId') || undefined,
+          invite: extractedCode || params.get('invite') || undefined,
+          roomCode: extractedCode || undefined,
+          roomId: extractedRoomId || undefined,
+          duel: params.get('duel') || undefined,
+          duelId: params.get('duelId') || undefined,
+          mode: params.get('mode') || undefined,
+          difficulty: params.get('difficulty') || undefined,
           isPublic,
           isPrivate,
           autoJoin: isPublic,

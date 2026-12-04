@@ -120,25 +120,28 @@ function createHandlers() {
       }
       const peerMap = rooms.get(roomId);
 
-      // Remove duplicate peer sessions for the same user in this room
-      for (const [existingPeerId, existingPeer] of peerMap.entries()) {
-        if (existingPeer.user_id === userId && existingPeerId !== peerId) {
-          peerMap.delete(existingPeerId);
-          signalQueues.delete(existingPeerId);
-          const oldStream = streams.get(existingPeerId);
-          if (oldStream) {
-            try {
-              oldStream.call.end();
-            } catch {}
-            streams.delete(existingPeerId);
+      // Remove duplicate peer sessions for the same authenticated user in this room
+      const isGenericGuest = !userId || userId === "guest" || userId === "anonymous";
+      if (!isGenericGuest) {
+        for (const [existingPeerId, existingPeer] of peerMap.entries()) {
+          if (existingPeer.user_id === userId && existingPeerId !== peerId) {
+            peerMap.delete(existingPeerId);
+            signalQueues.delete(existingPeerId);
+            const oldStream = streams.get(existingPeerId);
+            if (oldStream) {
+              try {
+                oldStream.call.end();
+              } catch {}
+              streams.delete(existingPeerId);
+            }
+            broadcastToRoom(roomId, existingPeerId, {
+              event_type: "peer_left",
+              room_id: roomId,
+              from_id: existingPeerId,
+              peer: toPeerProto(existingPeer),
+              timestamp: Date.now(),
+            });
           }
-          broadcastToRoom(roomId, existingPeerId, {
-            event_type: "peer_left",
-            room_id: roomId,
-            from_id: existingPeerId,
-            peer: toPeerProto(existingPeer),
-            timestamp: Date.now(),
-          });
         }
       }
 

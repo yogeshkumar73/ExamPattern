@@ -1,9 +1,11 @@
 // server.js — Custom Next.js server with Socket.IO for real-time Battle Arena
 const { createServer } = require('http');
 const { parse } = require('url');
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
 const next = require('next');
 const { Server } = require('socket.io');
-const { startVoiceGrpcServer } = require('./server/voice-grpc-server');
 const { initArena3DService } = require('./server/arena-3d-service');
 
 const dev = process.env.NODE_ENV !== 'production';
@@ -13,16 +15,56 @@ const port = process.env.PORT || 3000;
 const app = next({ dev, hostname, port, dir: __dirname });
 const handle = app.getRequestHandler();
 
+async function ensureFastApiVoiceService() {
+  if (process.env.DISABLE_AUTO_FASTAPI === '1') return;
+  const baseUrl = process.env.BATTLE_SERVICE_URL || 'http://127.0.0.1:8001';
+  if (!baseUrl.includes('127.0.0.1') && !baseUrl.includes('localhost')) return;
+  try {
+    const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(700) });
+    if (res.ok) {
+      console.log('🎙️ FastAPI Voice & Battle HTTP/2 service already active on', baseUrl);
+      return;
+    }
+  } catch {}
+
+  const venvWin = path.join(__dirname, 'server', 'battle-service', '.venv', 'Scripts', 'python.exe');
+  const venvUnix = path.join(__dirname, 'server', 'battle-service', '.venv', 'bin', 'python');
+  const pyBin = fs.existsSync(venvWin) ? venvWin : fs.existsSync(venvUnix) ? venvUnix : 'python';
+  const scriptPath = path.join(__dirname, 'server', 'battle-service', 'run_server.py');
+  if (!fs.existsSync(scriptPath)) return;
+
+  try {
+    const child = spawn(pyBin, [scriptPath], {
+      cwd: path.join(__dirname, 'server', 'battle-service'),
+      env: { ...process.env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout?.on('data', (d) => {
+      const msg = d.toString().trim();
+      if (msg && (msg.includes('Uvicorn running') || msg.includes('Battle Service ready'))) {
+        console.log('[FastAPI Voice/Battle]', msg);
+      }
+    });
+    child.on('error', (err) => {
+      console.warn('[FastAPI Voice] Auto-start warning:', err?.message || err);
+    });
+    const stopChild = () => { try { child.kill(); } catch {} };
+    process.once('exit', stopChild);
+    process.once('SIGINT', () => { stopChild(); process.exit(0); });
+    process.once('SIGTERM', () => { stopChild(); process.exit(0); });
+    console.log('🎙️ Launching FastAPI Voice & Battle HTTP/2 service on :8001...');
+  } catch (err) {
+    console.warn('[FastAPI Voice] Could not spawn Python service:', err?.message || err);
+  }
+}
+
 // In-memory battle rooms and matchmaking queues
 const matchmakingQueues = {}; // { mode_difficulty: [{ socketId, userId, name, avatar }] }
 const battleRooms = {};       // { roomId: { players, scores, status, questions, currentQ } }
 const chatRooms = {};         // { roomId: [{ socketId, userId, name }] }
 
 app.prepare().then(() => {
-  // Start gRPC Voice Connect server alongside HTTP/Socket.IO
-  startVoiceGrpcServer().catch((err) => {
-    console.warn('[Voice gRPC] Server startup warning:', err?.message || err);
-  });
+  ensureFastApiVoiceService().catch(() => {});
 
   const httpServer = createServer((req, res) => {
     const parsedUrl = parse(req.url, true);

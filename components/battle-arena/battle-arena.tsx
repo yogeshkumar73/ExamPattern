@@ -129,7 +129,7 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
   const [onlineCount, setOnlineCount] = useState(0)
   const [activeTab, setActiveTab] = useState('lobby')
   const [visitingProfileUser, setVisitingProfileUser] = useState<any | null>(null)
-  const [arena3dInvite, setArena3dInvite] = useState<{ roomCode?: string | null; roomId?: string | null } | null>(null)
+  const [arena3dInvite, setArena3dInvite] = useState<{ roomCode?: string | null; roomId?: string | null; nonce?: number } | null>(null)
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -140,26 +140,29 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
         const inv = detail?.invite || params.get('invite')
         const rCode = detail?.roomCode || params.get('roomCode')
         const rId = detail?.roomId || params.get('roomId')
-        const duel = params.get('duel')
-        const duelId = params.get('duelId')
-        const duelMode = params.get('mode')
-        const duelDiff = params.get('difficulty')
+        const duel = detail?.duel || params.get('duel')
+        const duelId = detail?.duelId || params.get('duelId')
+        const duelMode = detail?.mode || params.get('mode')
+        const duelDiff = detail?.difficulty || params.get('difficulty')
 
         if (detail?.openChatWith) {
           setActiveTab('friends')
-        } else if (tab === 'arena-3d' || tab === '3d' || rCode?.startsWith('3D-')) {
+        } else if (tab === 'arena-3d' || tab === '3d' || rCode?.startsWith('3D-') || rId?.startsWith('a3d_')) {
           setActiveTab('arena-3d')
           if (rCode || rId) {
-            setArena3dInvite({ roomCode: rCode, roomId: rId })
+            setArena3dInvite({ roomCode: rCode, roomId: rId, nonce: Date.now() })
           }
         } else if (tId || inv || tab === 'events' || tab === 'tournament' || rCode?.startsWith('TRN-')) {
           setActiveTab('tournament')
         } else if (tab === 'study-clash' || tab === 'clash' || tab === 'custom-room' || rCode?.startsWith('CLASH-')) {
           setActiveTab('study-clash')
-        } else if (tab === 'friends' || duel) {
+        } else if (tab === 'friends' || duel || duelId) {
           setActiveTab('friends')
           if (duelMode) setSelectedMode(duelMode)
           if (duelDiff) setSelectedDifficulty(duelDiff)
+          window.dispatchEvent(new CustomEvent('friends-updated'))
+        } else if (tab === 'voice') {
+          setActiveTab('voice')
         } else if (rCode) {
           setActiveTab('lobby')
           setSelectedBattleType('private')
@@ -175,7 +178,7 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
         applyRouteParams(e.detail)
       }
 
-      const handleOpenUnicast = (e: any) => {
+      const handleOpenUnicast = () => {
         setActiveTab('friends')
       }
 
@@ -185,15 +188,17 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
         }
       }
 
+      const handlePopState = () => applyRouteParams()
+
       window.addEventListener('arena-navigate', handleArenaNav)
       window.addEventListener('open-unicast-chat', handleOpenUnicast)
       window.addEventListener('open-visit-profile', handleOpenVisitProfile)
-      window.addEventListener('popstate', () => applyRouteParams())
+      window.addEventListener('popstate', handlePopState)
       return () => {
         window.removeEventListener('arena-navigate', handleArenaNav)
         window.removeEventListener('open-unicast-chat', handleOpenUnicast)
         window.removeEventListener('open-visit-profile', handleOpenVisitProfile)
-        window.removeEventListener('popstate', () => applyRouteParams())
+        window.removeEventListener('popstate', handlePopState)
       }
     }
   }, [])
@@ -1923,6 +1928,19 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                 user={arenaUser}
                 initialRoomCode={arena3dInvite?.roomCode}
                 initialRoomId={arena3dInvite?.roomId}
+                inviteNonce={arena3dInvite?.nonce}
+                onClearInvite={() => {
+                  setArena3dInvite(null)
+                  if (typeof window !== 'undefined') {
+                    const p = new URLSearchParams(window.location.search)
+                    p.delete('roomCode')
+                    p.delete('roomId')
+                    p.delete('isPublic')
+                    p.delete('isPrivate')
+                    const qs = p.toString()
+                    window.history.replaceState({}, '', qs ? `?${qs}` : '?step=arena&tab=arena-3d')
+                  }
+                }}
                 onOpenVoiceConnect={() => setActiveTab('voice')}
               />
             )}

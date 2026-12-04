@@ -46,6 +46,8 @@ interface Arena3DSectionProps {
   user: { id: string; name: string; avatar: string; xp?: number; arenaRank?: string }
   initialRoomCode?: string | null
   initialRoomId?: string | null
+  inviteNonce?: number
+  onClearInvite?: () => void
   onMatchSaved?: () => void
   onOpenVoiceConnect?: () => void
 }
@@ -67,7 +69,7 @@ const KEY_LABELS: Array<{ key: keyof KeyBindings; label: string }> = [
   { key: "pause", label: "Pause Menu" },
 ]
 
-export function Arena3DSection({ user, initialRoomCode, initialRoomId, onMatchSaved, onOpenVoiceConnect }: Arena3DSectionProps) {
+export function Arena3DSection({ user, initialRoomCode, initialRoomId, inviteNonce, onClearInvite, onMatchSaved, onOpenVoiceConnect }: Arena3DSectionProps) {
   const [subView, setSubView] = useState<MenuSubView>("menu")
   const [roomRules, setRoomRules] = useState<RoomRulesConfig>({ ...DEFAULT_ROOM_RULES })
   const [roomVisibility, setRoomVisibility] = useState<"public" | "private">("private")
@@ -123,7 +125,7 @@ export function Arena3DSection({ user, initialRoomCode, initialRoomId, onMatchSa
         roomId: initialRoomId || undefined,
       })
     }
-  }, [initialRoomCode, initialRoomId])
+  }, [initialRoomCode, initialRoomId, inviteNonce])
 
   const [telemetry, setTelemetry] = useState<{
     liveRooms: any[]
@@ -196,7 +198,12 @@ export function Arena3DSection({ user, initialRoomCode, initialRoomId, onMatchSa
 
   if (activeMatch) {
     return (
-      <Arena3DErrorBoundary onReset={() => setActiveMatch(null)}>
+      <Arena3DErrorBoundary
+        onReset={() => {
+          setActiveMatch(null)
+          onClearInvite?.()
+        }}
+      >
         <Arena3DGameView
           launchMode={activeMatch.launchMode}
           roomCode={activeMatch.roomCode}
@@ -209,6 +216,7 @@ export function Arena3DSection({ user, initialRoomCode, initialRoomId, onMatchSa
           keyBindings={keyBindings}
           onExit={(saved) => {
             setActiveMatch(null)
+            onClearInvite?.()
             fetchTelemetry()
             if (saved) onMatchSaved?.()
           }}

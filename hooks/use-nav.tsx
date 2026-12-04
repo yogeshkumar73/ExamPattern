@@ -159,11 +159,18 @@ export function NavProvider({ children }: { children: React.ReactNode }) {
           const stepParam = params.get("step") || params.get("tab")
           if (
             stepParam === "arena" ||
+            stepParam === "arena-3d" ||
+            stepParam === "3d" ||
+            stepParam === "study-clash" ||
+            stepParam === "clash" ||
+            stepParam === "voice" ||
             stepParam === "tournament" ||
             stepParam === "events" ||
             params.get("tournamentId") ||
             params.get("invite") ||
-            params.get("roomCode")
+            params.get("roomCode") ||
+            params.get("roomId") ||
+            params.get("duel")
           ) {
             if (hasValidSessionToken()) {
               setCurrentStep("arena")

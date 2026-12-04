@@ -30,6 +30,7 @@ import {
 import {
   Bot,
   Check,
+  Clock,
   Copy,
   Crown,
   Link2,
@@ -104,6 +105,8 @@ export function Arena3DGameView({
   const [showConsolePad, setShowConsolePad] = useState(() => controlMode !== "desktop")
   const [copiedCode, setCopiedCode] = useState(false)
   const [copiedLink, setCopiedLink] = useState(false)
+  const [lobbyNotice, setLobbyNotice] = useState<string | null>(null)
+  const [startingMatch, setStartingMatch] = useState(false)
 
   // Invite students panel state
   const [students, setStudents] = useState<Array<{ id: string; name: string; email?: string }>>([])
@@ -405,6 +408,64 @@ export function Arena3DGameView({
           localPhysRef.current.rotY = me.rotY
         }
 
+        const applyRoomSnapshot = (snap: Arena3DRoomSnapshot) => {
+          const prevStatus = roomRef.current?.status
+          roomRef.current = snap
+          setRoom(snap)
+          const myFighter = snap.players.find((p) => p.playerId === localPlayerIdRef.current)
+          if (myFighter && snap.status === "active") {
+            if (prevStatus !== "active") {
+              localPhysRef.current.x = myFighter.x
+              localPhysRef.current.y = myFighter.y
+              localPhysRef.current.z = myFighter.z
+              localPhysRef.current.rotY = myFighter.rotY
+              arenaSoundManager.startMusic()
+            } else {
+              const drift = Math.hypot(myFighter.x - localPhysRef.current.x, myFighter.z - localPhysRef.current.z)
+              if (drift > 2.4) {
+                localPhysRef.current.x = myFighter.x
+                localPhysRef.current.z = myFighter.z
+              }
+            }
+          }
+        }
+
+        const seenEventKeys = new Set<string>()
+        const handleRoomEvent = (eventType: string, payload: any, eventId?: string) => {
+          const key = eventId || `${eventType}_${payload?.id || payload?.timestamp || payload?.seconds || ""}_${payload?.attackerId || ""}`
+          if (eventId && seenEventKeys.has(eventId)) return
+          if (eventId) seenEventKeys.add(eventId)
+          else if (eventType !== "countdown" && seenEventKeys.has(key)) return
+          else seenEventKeys.add(key)
+
+          if (eventType === "countdown") {
+            arenaSoundManager.play("countdown")
+            setRoom((prev) => (prev ? { ...prev, status: "countdown", countdownSeconds: payload.seconds } : prev))
+          } else if (eventType === "match_start") {
+            applyRoomSnapshot(payload as Arena3DRoomSnapshot)
+            arenaSoundManager.startMusic()
+          } else if (eventType === "attack_fx") {
+            sceneCtrlRef.current?.spawnAttackFx(payload.x, payload.y, payload.z, payload.rotY, payload.type)
+            if (payload.attackerId !== localPlayerIdRef.current) {
+              arenaSoundManager.play(payload.type)
+            }
+          } else if (eventType === "hit") {
+            sceneCtrlRef.current?.spawnHitSparks(payload.x, payload.y, payload.z, payload.blocked)
+            arenaSoundManager.play(payload.blocked ? "block" : "hit")
+            setDamageEvents((prev) => [...prev.slice(-5), payload as DamageEvent])
+          } else if (eventType === "elimination") {
+            arenaSoundManager.play("elimination")
+            setKillFeed((prev) => [
+              ...prev.slice(-4),
+              { id: `kf_${payload.timestamp}_${Math.random()}`, text: `${payload.attackerName} eliminated ${payload.targetName}`, timestamp: payload.timestamp },
+            ])
+          } else if (eventType === "match_end") {
+            arenaSoundManager.stopMusic()
+            arenaSoundManager.play("victory")
+            setMatchResult(payload as MatchResultSummary)
+          }
+        }
+
         // Open Full-Duplex SSE Multicast Stream for real-time room & combat events
         eventSourceRef.current?.close()
         const es = new EventSource(
@@ -414,91 +475,81 @@ export function Arena3DGameView({
 
         es.addEventListener("room_state", (e: MessageEvent) => {
           try {
-            const snap: Arena3DRoomSnapshot = JSON.parse(e.data)
-            const prevStatus = roomRef.current?.status
-            roomRef.current = snap
-            setRoom(snap)
-            const myFighter = snap.players.find((p) => p.playerId === localPlayerIdRef.current)
-            if (myFighter && snap.status === "active") {
-              if (prevStatus !== "active") {
-                localPhysRef.current.x = myFighter.x
-                localPhysRef.current.y = myFighter.y
-                localPhysRef.current.z = myFighter.z
-                localPhysRef.current.rotY = myFighter.rotY
-                arenaSoundManager.startMusic()
-              } else {
-                const drift = Math.hypot(myFighter.x - localPhysRef.current.x, myFighter.z - localPhysRef.current.z)
-                if (drift > 2.4) {
-                  localPhysRef.current.x = myFighter.x
-                  localPhysRef.current.z = myFighter.z
-                }
-              }
-            }
+            applyRoomSnapshot(JSON.parse(e.data))
           } catch {}
         })
 
         es.addEventListener("countdown", (e: MessageEvent) => {
-          try {
-            const { seconds } = JSON.parse(e.data)
-            arenaSoundManager.play("countdown")
-            setRoom((prev) => (prev ? { ...prev, status: "countdown", countdownSeconds: seconds } : prev))
-          } catch {}
+          try { handleRoomEvent("countdown", JSON.parse(e.data)) } catch {}
         })
 
         es.addEventListener("match_start", (e: MessageEvent) => {
-          try {
-            const snap: Arena3DRoomSnapshot = JSON.parse(e.data)
-            roomRef.current = snap
-            setRoom(snap)
-            const myFighter = snap.players.find((p) => p.playerId === localPlayerIdRef.current)
-            if (myFighter) {
-              localPhysRef.current.x = myFighter.x
-              localPhysRef.current.y = myFighter.y
-              localPhysRef.current.z = myFighter.z
-              localPhysRef.current.rotY = myFighter.rotY
-            }
-            arenaSoundManager.startMusic()
-          } catch {}
+          try { handleRoomEvent("match_start", JSON.parse(e.data)) } catch {}
         })
 
         es.addEventListener("attack_fx", (e: MessageEvent) => {
-          try {
-            const fx = JSON.parse(e.data)
-            sceneCtrlRef.current?.spawnAttackFx(fx.x, fx.y, fx.z, fx.rotY, fx.type)
-            if (fx.attackerId !== localPlayerIdRef.current) {
-              arenaSoundManager.play(fx.type)
-            }
-          } catch {}
+          try { handleRoomEvent("attack_fx", JSON.parse(e.data)) } catch {}
         })
 
         es.addEventListener("hit", (e: MessageEvent) => {
           try {
-            const ev: DamageEvent = JSON.parse(e.data)
-            sceneCtrlRef.current?.spawnHitSparks(ev.x, ev.y, ev.z, ev.blocked)
-            arenaSoundManager.play(ev.blocked ? "block" : "hit")
-            setDamageEvents((prev) => [...prev.slice(-5), ev])
+            const ev = JSON.parse(e.data)
+            handleRoomEvent("hit", ev, ev?.id)
           } catch {}
         })
 
         es.addEventListener("elimination", (e: MessageEvent) => {
-          try {
-            const ev = JSON.parse(e.data)
-            arenaSoundManager.play("elimination")
-            setKillFeed((prev) => [
-              ...prev.slice(-4),
-              { id: `kf_${ev.timestamp}_${Math.random()}`, text: `${ev.attackerName} eliminated ${ev.targetName}`, timestamp: ev.timestamp },
-            ])
-          } catch {}
+          try { handleRoomEvent("elimination", JSON.parse(e.data)) } catch {}
         })
 
         es.addEventListener("match_end", (e: MessageEvent) => {
-          try {
-            const summary: MatchResultSummary = JSON.parse(e.data)
-            arenaSoundManager.stopMusic()
-            arenaSoundManager.play("victory")
-            setMatchResult(summary)
-          } catch {}
+          try { handleRoomEvent("match_end", JSON.parse(e.data)) } catch {}
         })
+
+        // Resilient adaptive polling fallback (keeps serverless multi-instance rooms synced even if SSE drops)
+        let lastEventTs = Date.now()
+        let pollInFlight = false
+        let pollTimer: ReturnType<typeof setTimeout> | null = null
+
+        const schedulePoll = () => {
+          if (cancelled) return
+          const st = roomRef.current?.status
+          if (st === "finished") return
+          const delay = st === "active" || st === "countdown" ? 260 : 900
+          pollTimer = setTimeout(async () => {
+            if (cancelled) return
+            if (!pollInFlight) {
+              pollInFlight = true
+              try {
+                const pollRes = await fetch(
+                  `/api/arena/arena-3d/live?action=poll&roomId=${encodeURIComponent(data.room.roomId)}&sinceTs=${lastEventTs}`
+                )
+                const pollData = await pollRes.json().catch(() => null)
+                if (!cancelled && pollData?.success && pollData.room) {
+                  applyRoomSnapshot(pollData.room)
+                  if (Array.isArray(pollData.events)) {
+                    for (const ev of pollData.events) {
+                      if (ev?.ts && ev.ts > lastEventTs) lastEventTs = ev.ts
+                      handleRoomEvent(ev.type, ev.data, ev.id)
+                    }
+                  }
+                }
+              } catch {} finally {
+                pollInFlight = false
+              }
+            }
+            schedulePoll()
+          }, delay)
+        }
+        schedulePoll()
+
+        const origCleanupEs = () => {
+          if (pollTimer) clearTimeout(pollTimer)
+        }
+        es.addEventListener("error", () => {
+          // Polling continues automatically
+        })
+        ;(es as any).__stopPoll = origCleanupEs
       } catch {
         if (!cancelled) {
           setErrorMsg("Failed to initialize 3D Arena room.")
@@ -511,11 +562,13 @@ export function Arena3DGameView({
     return () => {
       cancelled = true
       arenaSoundManager.stopMusic()
+      ;(eventSourceRef.current as any)?.__stopPoll?.()
       eventSourceRef.current?.close()
       eventSourceRef.current = null
       if (joinedRoomId && joinedPlayerId) {
         fetch("/api/arena/arena-3d/live", {
           method: "POST",
+          keepalive: true,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: "leave", roomId: joinedRoomId, playerId: joinedPlayerId }),
         }).catch(() => {})
@@ -598,7 +651,18 @@ export function Arena3DGameView({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, roomId: rId, playerId: pId, ...extra }),
       })
-      return await res.json().catch(() => null)
+      const data = await res.json().catch(() => null)
+      if (data?.room) {
+        roomRef.current = data.room
+        setRoom(data.room)
+      }
+      if (!res.ok && action !== "move" && data?.error) {
+        setLobbyNotice(data.error)
+        setTimeout(() => setLobbyNotice(null), 4000)
+      } else if (res.ok && action !== "move") {
+        setLobbyNotice(null)
+      }
+      return data
     } catch {
       return null
     }
@@ -1147,8 +1211,15 @@ export function Arena3DGameView({
     arenaSoundManager.updateSettings({ muted: next })
   }
 
-  const me = room?.players.find((p) => p.playerId === localPlayerId)
-  const isHost = Boolean(room && localPlayerId && room.hostPlayerId === localPlayerId)
+  const me = room?.players.find((p) => p.playerId === localPlayerId) || room?.players.find((p) => p.userId === user.id)
+  const isHost = Boolean(
+    room &&
+      ((localPlayerId && room.hostPlayerId === localPlayerId) ||
+        (user.id && room.hostUserId && room.hostUserId === user.id))
+  )
+  const readyCount = room ? room.players.filter((p) => p.ready).length : 0
+  const canStartWithHumans = Boolean(room && room.players.length >= 2)
+  const canStartWithBot = Boolean(room && room.players.length < 2 && room.rules?.allowBots !== false)
   const inviteUrl =
     room?.inviteLink ||
     (typeof window !== "undefined" && room
@@ -1182,9 +1253,29 @@ export function Arena3DGameView({
         </div>
       )}
 
-      {/* Waiting Lobby Overlay (Online Multiplayer with Host Rules, Team Switch, Voice & Student Invites) */}
+      {/* Single Persistent Full-Duplex Voice Bar across Lobby -> Countdown -> Active Match */}
+      {room && !isOffline && !errorMsg && room.status !== "finished" && (
+        <div
+          className={`absolute z-40 transition-all ${
+            room.status === "waiting"
+              ? "top-3 right-3 sm:top-4 sm:right-4"
+              : isLandscapeCompact
+              ? "top-10 right-2.5 sm:right-4"
+              : "top-12 right-2.5 sm:right-4"
+          }`}
+        >
+          <Arena3DVoiceBar
+            roomId={room.roomId}
+            team={me?.team || "solo"}
+            teamMode={room.rules?.teamMode}
+            user={user}
+          />
+        </div>
+      )}
+
+      {/* Waiting Lobby Overlay (Online Multiplayer with Host Rules, Starting Section, Team Switch & Student Invites) */}
       {room && room.status === "waiting" && !errorMsg && (
-        <div className="absolute inset-0 z-30 bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+        <div className="absolute inset-0 z-30 bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 pt-14 sm:pt-14 overflow-y-auto">
           <div className="bg-slate-950/95 border-2 border-indigo-500/40 rounded-3xl p-4 sm:p-6 max-w-3xl w-full space-y-4 shadow-2xl my-auto">
             {/* Header + Active Room ID / Code / Invite Link */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/10">
@@ -1199,6 +1290,11 @@ export function Arena3DGameView({
                   <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-500/40 text-[10px] font-black uppercase">
                     {room.rules?.difficulty} • {room.rules?.matchDurationSeconds}s
                   </Badge>
+                  {isHost && (
+                    <Badge className="bg-amber-500/20 text-amber-300 border-amber-400/40 text-[10px] font-black uppercase">
+                      <Crown className="w-3 h-3 mr-1" /> HOST
+                    </Badge>
+                  )}
                 </div>
                 <h3 className="text-lg sm:text-xl font-black text-white">
                   Active Room Lobby ({room.players.length}/{room.maxPlayers} Fighters)
@@ -1207,12 +1303,6 @@ export function Arena3DGameView({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <Arena3DVoiceBar
-                  roomId={room.roomId}
-                  team={me?.team || "solo"}
-                  teamMode={room.rules?.teamMode}
-                  user={user}
-                />
                 <button
                   type="button"
                   onClick={() => {
@@ -1239,6 +1329,39 @@ export function Arena3DGameView({
                 </button>
               </div>
             </div>
+
+            {/* Starting Time & Match Status Section (Visible to Host & All Fighters) */}
+            <div className="p-3 rounded-2xl bg-gradient-to-r from-cyan-950/40 via-indigo-950/40 to-slate-900/60 border border-cyan-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <div className="flex items-center gap-1.5 font-black text-cyan-300">
+                  <Clock className="w-4 h-4 text-cyan-400" />
+                  <span>Starting Countdown: {room.rules?.countdownSeconds ?? room.countdownSeconds ?? 10}s</span>
+                </div>
+                <span className="text-white/25 hidden sm:inline">|</span>
+                <div className="font-bold text-white/80">
+                  Match Duration: <span className="text-emerald-300">{room.rules?.matchDurationSeconds ?? room.matchTimerSeconds ?? 180}s</span>
+                </div>
+                <span className="text-white/25 hidden sm:inline">|</span>
+                <div className="font-bold text-white/80">
+                  Ready: <span className="text-amber-300">{readyCount}/{room.players.length}</span>
+                </div>
+              </div>
+              <div className="text-[11px] text-white/65 font-medium">
+                {room.players.length < 2
+                  ? isHost
+                    ? room.rules?.allowBots !== false
+                      ? "Waiting for friends — or click Start with AI Fighter"
+                      : "Waiting for at least 2 players to join"
+                    : "Waiting for host or more fighters..."
+                  : "Auto-starts when all fighters are Ready (or Host starts now)"}
+              </div>
+            </div>
+
+            {lobbyNotice && (
+              <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-200 font-semibold">
+                {lobbyNotice}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* Left: Players & Team Assignment */}
@@ -1419,19 +1542,36 @@ export function Arena3DGameView({
               {!isSpectator && (
                 <Button
                   onClick={() => postRoomAction("ready", { ready: !me?.ready })}
-                  className={`flex-1 font-black rounded-xl ${
+                  className={`flex-1 min-w-[140px] font-black rounded-xl ${
                     me?.ready ? "bg-amber-600 hover:bg-amber-500" : "bg-emerald-600 hover:bg-emerald-500"
                   } text-white`}
                 >
                   {me?.ready ? "Cancel Ready" : "Ready to Fight"}
                 </Button>
               )}
-              {isHost && room.players.length >= 2 && (
+              {isHost && (
                 <Button
-                  onClick={() => postRoomAction("force_start")}
-                  className="flex-1 bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white font-black rounded-xl gap-1.5"
+                  disabled={startingMatch || (!canStartWithHumans && !canStartWithBot)}
+                  onClick={async () => {
+                    setStartingMatch(true)
+                    try {
+                      await postRoomAction(canStartWithHumans ? "force_start" : "start_with_bot")
+                    } finally {
+                      setStartingMatch(false)
+                    }
+                  }}
+                  className="flex-1 min-w-[180px] bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white font-black rounded-xl gap-1.5 disabled:opacity-50"
                 >
-                  <Play className="w-4 h-4 fill-current" /> Start Countdown
+                  {startingMatch ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Play className="w-4 h-4 fill-current" />
+                  )}
+                  {canStartWithHumans
+                    ? `Start Match (${room.rules?.countdownSeconds || 10}s)`
+                    : canStartWithBot
+                    ? `Start Now (vs AI • ${room.rules?.countdownSeconds || 10}s)`
+                    : "Need 2+ Players to Start"}
                 </Button>
               )}
               <Button onClick={() => onExit(false)} variant="outline" className="border-white/20 text-white rounded-xl font-bold">
@@ -1464,18 +1604,6 @@ export function Arena3DGameView({
             onToggleRotateMode={toggleRotateMode}
             onLeaveMatch={() => onExit(false)}
           />
-
-          {/* Full-Duplex Multicast Voice Bar (top-center-right) */}
-          {!isOffline && (
-            <div className={`absolute right-2.5 sm:right-4 z-20 ${isLandscapeCompact ? "top-10" : "top-12"}`}>
-              <Arena3DVoiceBar
-                roomId={room.roomId}
-                team={me?.team || "solo"}
-                teamMode={room.rules?.teamMode}
-                user={user}
-              />
-            </div>
-          )}
 
           {/* Console Control & Fight Buttons */}
           {showConsolePad && !isSpectator && !me?.eliminated && !isPaused && (

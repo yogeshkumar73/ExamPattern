@@ -71,7 +71,7 @@ export function DuelVoiceChat({
   const [connectionStatus, setConnectionStatus] = useState<
     "idle" | "connecting" | "connected" | "error"
   >("idle")
-  const [protocolMode, setProtocolMode] = useState<"grpc" | "webrtc">("grpc")
+  const [protocolMode, setProtocolMode] = useState<"http2" | "webrtc">("http2")
   const [audioLevel, setAudioLevel] = useState(0)
   const [opponentSpeaking, setOpponentSpeaking] = useState(false)
   const [opponentConnected, setOpponentConnected] = useState(false)
@@ -82,9 +82,14 @@ export function DuelVoiceChat({
   )
   const localStreamRef = useRef<MediaStream | null>(null)
   const eventSourceRef = useRef<EventSource | null>(null)
+  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map())
   const remoteAudiosRef = useRef<Map<string, HTMLAudioElement>>(new Map())
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map())
+  const isDeafenedRef = useRef(false)
+  useEffect(() => {
+    isDeafenedRef.current = isDeafened
+  }, [isDeafened])
 
   // Web Audio Context & Analyzer
   const audioCtxRef = useRef<AudioContext | null>(null)
@@ -185,7 +190,7 @@ export function DuelVoiceChat({
   // Send signaling messages for WebRTC via gRPC Gateway
   const sendSignal = async (type: string, data: any) => {
     try {
-      await fetch("/api/arena/voice-grpc", {
+      await fetch("/api/arena/voice-fastapi", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -240,10 +245,11 @@ export function DuelVoiceChat({
       if (!audio) {
         audio = new Audio()
         audio.autoplay = true
+        ;(audio as any).playsInline = true
         remoteAudiosRef.current.set(targetPeerId, audio)
       }
-      audio.srcObject = e.streams[0]
-      audio.muted = isDeafened
+      audio.srcObject = e.streams?.[0] || new MediaStream([e.track])
+      audio.muted = isDeafenedRef.current
       audio.play().catch(() => {})
       hasOpponentStreamRef.current = true
       setOpponentConnected(true)
@@ -261,7 +267,7 @@ export function DuelVoiceChat({
         pc.connectionState === "disconnected" ||
         pc.connectionState === "failed"
       ) {
-        setProtocolMode("grpc")
+        setProtocolMode("http2")
       }
     }
 
@@ -284,7 +290,6 @@ export function DuelVoiceChat({
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
-            latency: 0.02,
           },
         })
       } catch (err: any) {
@@ -296,7 +301,7 @@ export function DuelVoiceChat({
       setupAudioAnalyzer(stream)
 
       // 1. Register peer in gRPC Voice Room
-      const joinRes = await fetch("/api/arena/voice-grpc", {
+      const joinRes = await fetch("/api/arena/voice-fastapi", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -314,12 +319,71 @@ export function DuelVoiceChat({
 
       setIsJoined(true)
       setConnectionStatus("connected")
-      setProtocolMode("grpc")
+      setProtocolMode("http2")
+
+      const ensureOffer = async (targetPeerId: string) => {
+        if (!targetPeerId || targetPeerId === myPeerIdRef.current) return
+        if (peerConnectionsRef.current.has(targetPeerId)) return
+        const pc = getOrCreatePeerConnection(targetPeerId)
+        if (myPeerIdRef.current > targetPeerId) {
+          try {
+            const offer = await pc.createOffer({ offerToReceiveAudio: true })
+            await pc.setLocalDescription(offer)
+            await sendSignal("offer", {
+              targetId: targetPeerId,
+              fromId: myPeerIdRef.current,
+              sdp: offer,
+            })
+          } catch {}
+        }
+      }
+
+      const handleIncomingSignal = async (sig: any) => {
+        try {
+          const { fromId, type, payload } = sig
+          if (!fromId || fromId === myPeerIdRef.current) return
+          const pc = getOrCreatePeerConnection(fromId)
+
+          const sdpData = payload?.sdp || payload
+          const candidateData = payload?.candidate || payload
+
+          if (type === "offer" && sdpData) {
+            if (pc.signalingState !== "stable") {
+              if (myPeerIdRef.current > fromId) return
+              await pc.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit)
+            }
+            await pc.setRemoteDescription(new RTCSessionDescription(sdpData))
+            await flushCandidates(fromId, pc)
+            const answer = await pc.createAnswer()
+            await pc.setLocalDescription(answer)
+            await sendSignal("answer", {
+              targetId: fromId,
+              fromId: myPeerIdRef.current,
+              sdp: answer,
+            })
+          } else if (type === "answer" && sdpData) {
+            if (pc.signalingState === "have-local-offer") {
+              await pc.setRemoteDescription(new RTCSessionDescription(sdpData))
+              await flushCandidates(fromId, pc)
+            }
+          } else if (type === "candidate" && candidateData) {
+            if (pc.remoteDescription) {
+              try {
+                await pc.addIceCandidate(new RTCIceCandidate(candidateData))
+              } catch (_) {}
+            } else {
+              const list = pendingCandidatesRef.current.get(fromId) || []
+              list.push(candidateData)
+              pendingCandidatesRef.current.set(fromId, list)
+            }
+          }
+        } catch (_) {}
+      }
 
       // 2. Open gRPC Server-Streaming SSE channel for real-time WebRTC signaling
       eventSourceRef.current?.close()
       const es = new EventSource(
-        `/api/arena/voice-grpc?action=stream&roomId=${encodeURIComponent(roomId)}&peerId=${encodeURIComponent(myPeerIdRef.current)}`
+        `/api/arena/voice-fastapi?action=stream&roomId=${encodeURIComponent(roomId)}&peerId=${encodeURIComponent(myPeerIdRef.current)}`
       )
       eventSourceRef.current = es
 
@@ -328,12 +392,17 @@ export function DuelVoiceChat({
           const data = JSON.parse(e.data)
           if (Array.isArray(data.peers) && data.peers.length > 0) {
             setOpponentConnected(true)
+            data.peers.forEach((p: any) => ensureOffer(p.id))
           }
         } catch {}
       })
 
-      es.addEventListener("peer_joined", () => {
+      es.addEventListener("peer_joined", (e: MessageEvent) => {
         setOpponentConnected(true)
+        try {
+          const { peer } = JSON.parse(e.data)
+          if (peer?.id) ensureOffer(peer.id)
+        } catch {}
       })
 
       es.addEventListener("peer_left", (e: MessageEvent) => {
@@ -369,36 +438,7 @@ export function DuelVoiceChat({
       es.addEventListener("signal", async (e: MessageEvent) => {
         try {
           const sig = JSON.parse(e.data)
-          const { fromId, type, payload } = sig
-          const pc = getOrCreatePeerConnection(fromId)
-
-          const sdpData = payload?.sdp || payload
-          const candidateData = payload?.candidate || payload
-
-          if (type === "offer" && sdpData) {
-            await pc.setRemoteDescription(new RTCSessionDescription(sdpData))
-            await flushCandidates(fromId, pc)
-            const answer = await pc.createAnswer()
-            await pc.setLocalDescription(answer)
-            await sendSignal("answer", {
-              targetId: fromId,
-              fromId: myPeerIdRef.current,
-              sdp: answer,
-            })
-          } else if (type === "answer" && sdpData) {
-            await pc.setRemoteDescription(new RTCSessionDescription(sdpData))
-            await flushCandidates(fromId, pc)
-          } else if (type === "candidate" && candidateData) {
-            if (pc.remoteDescription) {
-              try {
-                await pc.addIceCandidate(new RTCIceCandidate(candidateData))
-              } catch (_) {}
-            } else {
-              const list = pendingCandidatesRef.current.get(fromId) || []
-              list.push(candidateData)
-              pendingCandidatesRef.current.set(fromId, list)
-            }
-          }
+          await handleIncomingSignal(sig)
         } catch (_) {}
       })
 
@@ -406,18 +446,37 @@ export function DuelVoiceChat({
       if (joinData?.success && Array.isArray(joinData.peers) && joinData.peers.length > 0) {
         setOpponentConnected(true)
         for (const peer of joinData.peers) {
-          if (!peerConnectionsRef.current.has(peer.id)) {
-            const pc = getOrCreatePeerConnection(peer.id)
-            const offer = await pc.createOffer({ offerToReceiveAudio: true })
-            await pc.setLocalDescription(offer)
-            await sendSignal("offer", {
-              targetId: peer.id,
-              fromId: myPeerIdRef.current,
-              sdp: offer,
-            })
-          }
+          await ensureOffer(peer.id)
         }
       }
+
+      // 4. Polling fallback for serverless / cross-container resilience
+      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current)
+      let pollBusy = false
+      pollIntervalRef.current = setInterval(async () => {
+        if (pollBusy) return
+        pollBusy = true
+        try {
+          const res = await fetch(
+            `/api/arena/voice-fastapi?action=poll&roomId=${encodeURIComponent(roomId)}&peerId=${encodeURIComponent(myPeerIdRef.current)}`
+          )
+          const data = await res.json().catch(() => null)
+          if (!data?.success) return
+          if (Array.isArray(data.peers)) {
+            setOpponentConnected(data.peers.length > 0)
+            for (const p of data.peers) {
+              await ensureOffer(p.id)
+            }
+          }
+          if (Array.isArray(data.signals)) {
+            for (const sig of data.signals) {
+              await handleIncomingSignal(sig)
+            }
+          }
+        } catch {} finally {
+          pollBusy = false
+        }
+      }, 1800)
     } catch (err: any) {
       console.error("[DuelVoice] Error accessing microphone:", err)
       setConnectionStatus("error")
@@ -431,6 +490,10 @@ export function DuelVoiceChat({
 
   // Stop Voice Session
   const stopVoice = useCallback(async () => {
+    if (pollIntervalRef.current) {
+      clearInterval(pollIntervalRef.current)
+      pollIntervalRef.current = null
+    }
     eventSourceRef.current?.close()
     eventSourceRef.current = null
     if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current)
@@ -452,7 +515,7 @@ export function DuelVoiceChat({
     hasOpponentStreamRef.current = false
 
     try {
-      await fetch("/api/arena/voice-grpc", {
+      await fetch("/api/arena/voice-fastapi", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -481,7 +544,7 @@ export function DuelVoiceChat({
         t.enabled = !nextMuted
       })
       setIsMuted(nextMuted)
-      fetch("/api/arena/voice-grpc", {
+      fetch("/api/arena/voice-fastapi", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -557,9 +620,9 @@ export function DuelVoiceChat({
           <Badge
             variant="outline"
             className="hidden md:inline-flex text-[9px] px-1.5 py-0 h-4 border-indigo-500/40 text-indigo-300 font-mono"
-            title="gRPC Signaling & WebRTC Audio Engine active"
+            title="FastAPI HTTP/2 Signaling & WebRTC Audio Engine active"
           >
-            {protocolMode === "webrtc" ? "gRPC + WEBRTC" : "gRPC VOICE"}
+            {protocolMode === "webrtc" ? "HTTP/2 + WEBRTC" : "FASTAPI HTTP/2"}
           </Badge>
         )}
       </div>

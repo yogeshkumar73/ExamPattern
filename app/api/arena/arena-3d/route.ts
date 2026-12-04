@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import dbConnect from "@/lib/mongodb";
 import Arena3DMatch from "@/models/Arena3DMatch";
+import Arena3DRoom from "@/models/Arena3DRoom";
 import User from "@/models/User";
 import { CHARACTERS_3D } from "@/lib/arena-3d/types";
 
@@ -74,6 +75,35 @@ export async function GET(req: NextRequest) {
 
     try {
       await dbConnect();
+
+      const dbLiveRooms = await Arena3DRoom.find({
+        isPrivate: false,
+        status: { $in: ["waiting", "countdown", "active"] },
+        expiresAt: { $gt: new Date() },
+      })
+        .sort({ createdAt: -1 })
+        .limit(15)
+        .lean()
+        .catch(() => []);
+
+      for (const r of dbLiveRooms as any[]) {
+        if (!r?.roomId || combinedRooms.has(r.roomId)) continue;
+        const playerCount = Array.isArray(r.players) ? r.players.length : Number(r.playerCount) || 0;
+        if (playerCount <= 0) continue;
+        combinedRooms.set(r.roomId, {
+          roomId: r.roomId,
+          roomCode: r.roomCode,
+          hostName: r.hostName || "Host",
+          status: r.status,
+          playerCount,
+          maxPlayers: r.rules?.maxPlayers || 4,
+          teamMode: r.rules?.teamMode || "ffa",
+          difficulty: r.rules?.difficulty || "intermediate",
+          matchDurationSeconds: r.rules?.matchDurationSeconds || 180,
+          spectatorCount: Array.isArray(r.spectators) ? r.spectators.length : 0,
+          inviteLink: r.inviteLink || "",
+        });
+      }
 
       if (userId) {
         history = await Arena3DMatch.find({ "participants.userId": userId })

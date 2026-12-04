@@ -47,6 +47,7 @@ from routes.leaderboard import router as leaderboard_router
 from routes.exam_analyzer import router as exam_analyzer_router
 from routes.exam_evaluator import router as exam_evaluator_router
 from routes.arena_3d import router as arena_3d_router
+from routes.voice import router as voice_router
 from utils.logger import get_logger
 
 logger = get_logger("battle-service")
@@ -210,6 +211,7 @@ app.include_router(leaderboard_router)
 app.include_router(exam_analyzer_router)
 app.include_router(exam_evaluator_router)
 app.include_router(arena_3d_router)
+app.include_router(voice_router)
 
 
 # ── Metrics (Prometheus / Grafana) ────────────────────────────

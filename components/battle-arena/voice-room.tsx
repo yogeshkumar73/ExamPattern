@@ -215,15 +215,45 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
   const matchPollRef      = useRef<NodeJS.Timeout | null>(null)
   const matchTimerRef     = useRef<NodeJS.Timeout | null>(null)
   const pendingCandidates = useRef<Record<string, RTCIceCandidateInit[]>>({})
+  const makingOfferRef    = useRef<Record<string, boolean>>({})
+  const iceRestartTimers  = useRef<Record<string, NodeJS.Timeout>>({})
+  const joinedRef         = useRef(false)
+  const joiningRef        = useRef(false)
+  const peersRef          = useRef<Peer[]>([])
+  const isMutedRef        = useRef(false)
+  const isDeafenedRef     = useRef(false)
+  const isPTTRef          = useRef(false)
+  const pttActiveRef      = useRef(false)
+  const peerVolumesRef    = useRef<Record<string, number>>({})
+  const sseConnectedRef   = useRef(false)
 
   useEffect(() => {
     activeChannelRef.current = activeChannel
   }, [activeChannel])
 
+  useEffect(() => { joinedRef.current = joined }, [joined])
+  useEffect(() => { peersRef.current = peers }, [peers])
+  useEffect(() => { isMutedRef.current = isMuted }, [isMuted])
+  useEffect(() => { isDeafenedRef.current = isDeafened }, [isDeafened])
+  useEffect(() => { isPTTRef.current = isPTT }, [isPTT])
+  useEffect(() => { pttActiveRef.current = pttActive }, [pttActive])
+  useEffect(() => { peerVolumesRef.current = peerVolumes }, [peerVolumes])
+
+  const resumeAudioPlayback = useCallback(() => {
+    if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+      audioCtxRef.current.resume().catch(() => {})
+    }
+    Object.values(remoteAudios.current).forEach((audio) => {
+      if (audio && audio.paused && audio.srcObject) {
+        audio.play().catch(() => {})
+      }
+    })
+  }, [])
+
   // ── gRPC Signaling Transmitter ──────────────────────────────────────────────
   const sendSignal = useCallback(async (type: "offer" | "answer" | "candidate", data: { targetId: string; offer?: RTCSessionDescriptionInit; answer?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit }) => {
     try {
-      await fetch("/api/arena/voice-grpc", {
+      await fetch("/api/arena/voice-fastapi", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -236,7 +266,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
         }),
       })
     } catch (err) {
-      console.warn("[Voice gRPC] Signal error:", err)
+      console.warn("[Voice HTTP/2] Signal error:", err)
     }
   }, [myPeerId])
 
@@ -272,7 +302,17 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
 
   // ── Create RTCPeerConnection ────────────────────────────────────────────────
   const createPC = useCallback((peerId: string, isInitiator = false): RTCPeerConnection => {
-    if (peerConns.current[peerId]) return peerConns.current[peerId]
+    const existing = peerConns.current[peerId]
+    if (existing) {
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach((t) => {
+          if (!existing.getSenders().some((s) => s.track?.id === t.id)) {
+            existing.addTrack(t, localStreamRef.current!)
+          }
+        })
+      }
+      return existing
+    }
 
     const pc = new RTCPeerConnection(ICE_SERVERS)
     peerConns.current[peerId] = pc
@@ -303,55 +343,146 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
     }
 
     pc.oniceconnectionstatechange = () => {
-      setPeers(prev => prev.map(p => p.id === peerId ? { ...p, iceState: pc.iceConnectionState } : p))
-      if (pc.iceConnectionState === "failed") {
-        pc.restartIce?.()
+      const state = pc.iceConnectionState
+      setPeers(prev => prev.map(p => p.id === peerId ? { ...p, iceState: state } : p))
+
+      if (state === "connected" || state === "completed") {
+        if (iceRestartTimers.current[peerId]) {
+          clearTimeout(iceRestartTimers.current[peerId])
+          delete iceRestartTimers.current[peerId]
+        }
+        resumeAudioPlayback()
+        return
+      }
+
+      if (state === "failed" || state === "disconnected") {
+        if (!iceRestartTimers.current[peerId]) {
+          const delay = state === "failed" ? 400 : 3000
+          iceRestartTimers.current[peerId] = setTimeout(async () => {
+            delete iceRestartTimers.current[peerId]
+            const currentPc = peerConns.current[peerId]
+            if (!currentPc || currentPc !== pc) return
+            if (currentPc.iceConnectionState !== "failed" && currentPc.iceConnectionState !== "disconnected") return
+            if (myPeerId > peerId && currentPc.signalingState === "stable") {
+              try {
+                makingOfferRef.current[peerId] = true
+                currentPc.restartIce?.()
+                const offer = await currentPc.createOffer({ iceRestart: true, offerToReceiveAudio: true })
+                await currentPc.setLocalDescription(offer)
+                await sendSignal("offer", { targetId: peerId, offer })
+              } catch (err) {
+                console.warn("[Voice] ICE restart offer failed:", err)
+              } finally {
+                makingOfferRef.current[peerId] = false
+              }
+            }
+          }, delay)
+        }
       }
     }
 
     // Direct, crystal-clear audio playback without Web Audio destination echo/blocking
     pc.ontrack = e => {
-      const stream = e.streams[0] || new MediaStream([e.track])
+      const stream = e.streams?.[0] || new MediaStream([e.track])
+      const deafened = isDeafenedRef.current
+      const vol = peerVolumesRef.current[peerId] ?? 100
 
       // Native HTMLAudioElement handles playback (supports echo cancellation & hardware mixer)
       let audio = remoteAudios.current[peerId]
       if (!audio) {
         audio = new Audio()
         audio.autoplay = true
-        audio.muted = isDeafened
-        const vol = peerVolumes[peerId] ?? 100
-        audio.volume = isDeafened ? 0 : Math.min(1, Math.max(0, vol / 100))
+        ;(audio as any).playsInline = true
+        audio.muted = deafened
+        audio.volume = deafened ? 0 : Math.min(1, Math.max(0, vol / 100))
         audio.srcObject = stream
         audio.play().catch(err => console.warn("[Voice] Playback waiting for interaction:", err))
         remoteAudios.current[peerId] = audio
-      } else if (audio.srcObject !== stream) {
-        audio.srcObject = stream
+      } else {
+        audio.muted = deafened
+        audio.volume = deafened ? 0 : Math.min(1, Math.max(0, vol / 100))
+        if (audio.srcObject !== stream) {
+          audio.srcObject = stream
+        }
         audio.play().catch(() => {})
       }
 
       // Analyser for VU meter only (does not route to speakers to avoid echo)
       const ctx = audioCtxRef.current
-      if (ctx && !remoteAnalysers.current[peerId]) {
-        try {
-          const src = ctx.createMediaStreamSource(stream)
-          const an = ctx.createAnalyser()
-          an.fftSize = 256
-          an.smoothingTimeConstant = 0.65
-          src.connect(an)
-          remoteAnalysers.current[peerId] = an
-        } catch (err) {
-          console.warn("[Voice] Web Audio analyser connection error:", err)
+      if (ctx) {
+        if (ctx.state === "suspended") {
+          ctx.resume().catch(() => {})
+        }
+        if (!remoteAnalysers.current[peerId]) {
+          try {
+            const src = ctx.createMediaStreamSource(stream)
+            const an = ctx.createAnalyser()
+            an.fftSize = 256
+            an.smoothingTimeConstant = 0.65
+            src.connect(an)
+            remoteAnalysers.current[peerId] = an
+          } catch (err) {
+            console.warn("[Voice] Web Audio analyser connection error:", err)
+          }
         }
       }
     }
 
     return pc
-  }, [isDeafened, peerVolumes, sendSignal, setupDataChannel])
+  }, [myPeerId, resumeAudioPlayback, sendSignal, setupDataChannel])
 
-  // ── WebRTC Signal Handlers ──────────────────────────────────────────────────
+  // Deterministic WebRTC connection initiation (prevents simultaneous-join glare)
+  const ensurePeerConnection = useCallback(async (remotePeerId: string) => {
+    if (!remotePeerId || remotePeerId === myPeerId) return
+    const alreadyExists = Boolean(peerConns.current[remotePeerId])
+    const isInitiator = myPeerId > remotePeerId
+    const pc = createPC(remotePeerId, isInitiator)
+    if (alreadyExists) return
+
+    if (isInitiator) {
+      try {
+        makingOfferRef.current[remotePeerId] = true
+        const offer = await pc.createOffer({ offerToReceiveAudio: true })
+        await pc.setLocalDescription(offer)
+        await sendSignal("offer", { targetId: remotePeerId, offer })
+      } catch (err) {
+        console.error("[Voice gRPC] Offer initiation error:", remotePeerId, err)
+      } finally {
+        makingOfferRef.current[remotePeerId] = false
+      }
+    } else {
+      // Safety fallback: if higher-ID peer never initiated within 2.5s, initiate from our side
+      setTimeout(async () => {
+        const currentPc = peerConns.current[remotePeerId]
+        if (!currentPc || currentPc !== pc || !joinedRef.current) return
+        if (currentPc.remoteDescription || currentPc.signalingState !== "stable") return
+        try {
+          makingOfferRef.current[remotePeerId] = true
+          const offer = await currentPc.createOffer({ offerToReceiveAudio: true })
+          await currentPc.setLocalDescription(offer)
+          await sendSignal("offer", { targetId: remotePeerId, offer })
+        } catch {} finally {
+          makingOfferRef.current[remotePeerId] = false
+        }
+      }, 2500)
+    }
+  }, [createPC, myPeerId, sendSignal])
+
+  // ── WebRTC Signal Handlers (Perfect Negotiation) ────────────────────────────
   const handleReceiveOffer = useCallback(async (fromId: string, offer: RTCSessionDescriptionInit) => {
     try {
+      if (!offer || !offer.sdp) return
       const pc = createPC(fromId, false)
+      const polite = myPeerId < fromId
+      const offerCollision = Boolean(makingOfferRef.current[fromId]) || pc.signalingState !== "stable"
+
+      if (offerCollision) {
+        if (!polite) {
+          return
+        }
+        await pc.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit)
+      }
+
       await pc.setRemoteDescription(new RTCSessionDescription(offer))
       await flushCandidates(fromId, pc)
       const answer = await pc.createAnswer()
@@ -360,10 +491,11 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
     } catch (err) {
       console.error("[Voice] Receive offer error:", err)
     }
-  }, [createPC, flushCandidates, sendSignal])
+  }, [createPC, flushCandidates, myPeerId, sendSignal])
 
   const handleReceiveAnswer = useCallback(async (fromId: string, answer: RTCSessionDescriptionInit) => {
     try {
+      if (!answer || !answer.sdp) return
       const pc = peerConns.current[fromId]
       if (pc && pc.signalingState === "have-local-offer") {
         await pc.setRemoteDescription(new RTCSessionDescription(answer))
@@ -375,6 +507,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
   }, [flushCandidates])
 
   const handleReceiveCandidate = useCallback(async (fromId: string, candidate: RTCIceCandidateInit) => {
+    if (!candidate) return
     const pc = peerConns.current[fromId]
     if (!pc || !pc.remoteDescription) {
       if (!pendingCandidates.current[fromId]) pendingCandidates.current[fromId] = []
@@ -386,16 +519,16 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
     } catch {}
   }, [])
 
-  // ── gRPC Room Metadata & Counts Sync ────────────────────────────────────────
+  // ── FastAPI HTTP/2 Room Metadata & Counts Sync ──────────────────────────────
   const fetchRoomMeta = useCallback(async () => {
     try {
       const [res, matchRes] = await Promise.all([
-        fetch("/api/arena/voice-grpc?action=counts"),
+        fetch("/api/arena/voice-fastapi?action=counts"),
         fetch("/api/arena/voice-match").catch(() => null),
       ])
       const data = await res.json()
       if (data?.success) {
-        setSignalingStatus("Online (gRPC Stream)")
+        setSignalingStatus(data?.protocol === "FastAPI-HTTP2" ? "Online (FastAPI HTTP/2)" : "Online (HTTP/2 Stream)")
         setSignalingOk(true)
       }
       if (data?.counts) setChannelCounts(data.counts)
@@ -420,8 +553,8 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
         }
       }
     } catch (err) {
-      console.warn("[Voice gRPC] Counts fetch error:", err)
-      setSignalingStatus("Reconnecting (gRPC)")
+      console.warn("[Voice HTTP/2] Counts fetch error:", err)
+      setSignalingStatus("Reconnecting (HTTP/2)")
       setSignalingOk(false)
     }
   }, [])
@@ -436,12 +569,18 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
     }
   }, [fetchRoomMeta])
 
-  // ── gRPC Server-Streaming Signal Listener ───────────────────────────────────
+  // ── gRPC Server-Streaming + Polling Hybrid Signal Listener ──────────────────
   const removePeerCleanup = useCallback((peerId: string) => {
     setPeers(prev => prev.filter(p => p.id !== peerId))
+    if (iceRestartTimers.current[peerId]) {
+      clearTimeout(iceRestartTimers.current[peerId])
+      delete iceRestartTimers.current[peerId]
+    }
+    delete makingOfferRef.current[peerId]
     peerConns.current[peerId]?.close()
     delete peerConns.current[peerId]
     if (remoteAudios.current[peerId]) {
+      remoteAudios.current[peerId].pause()
       remoteAudios.current[peerId].srcObject = null
       delete remoteAudios.current[peerId]
     }
@@ -451,53 +590,105 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
     delete dataChannelsRef.current[peerId]
   }, [])
 
+  const handlersRef = useRef({
+    ensurePeerConnection,
+    handleReceiveOffer,
+    handleReceiveAnswer,
+    handleReceiveCandidate,
+    removePeerCleanup,
+    fetchRoomMeta,
+  })
+  handlersRef.current = {
+    ensurePeerConnection,
+    handleReceiveOffer,
+    handleReceiveAnswer,
+    handleReceiveCandidate,
+    removePeerCleanup,
+    fetchRoomMeta,
+  }
+
   useEffect(() => {
     if (!joined) return
 
+    const roomId = activeChannel.id
+    const joinedAt = Date.now()
+    let cancelled = false
+    let pollInFlight = false
+
+    const applyPeerList = (rawPeers: any[], allowPrune: boolean) => {
+      if (!Array.isArray(rawPeers)) return
+      const activeIds = new Set(rawPeers.map((p: any) => p.id).filter(Boolean))
+      if (allowPrune) {
+        Object.keys(peerConns.current).forEach(pId => {
+          if (!activeIds.has(pId)) handlersRef.current.removePeerCleanup(pId)
+        })
+      }
+      setPeers(prev => {
+        const map = new Map(prev.map(p => [p.id, p]))
+        const next: Peer[] = []
+        rawPeers.forEach((p: any) => {
+          if (!p?.id || p.id === myPeerId) return
+          const existing = map.get(p.id)
+          next.push({
+            id: p.id,
+            userId: p.userId,
+            name: p.name || "Student",
+            avatar: p.avatar || `https://api.dicebear.com/8.x/initials/svg?seed=${encodeURIComponent(p.name || "S")}`,
+            rank: p.rank || "Unranked",
+            isMuted: p.isMuted ?? existing?.isMuted ?? false,
+            isSpeaking: p.isSpeaking ?? existing?.isSpeaking ?? false,
+            iceState: peerConns.current[p.id]?.iceConnectionState || existing?.iceState,
+          })
+        })
+        return next
+      })
+      rawPeers.forEach((p: any) => {
+        if (p?.id && p.id !== myPeerId) {
+          handlersRef.current.ensurePeerConnection(p.id)
+        }
+      })
+    }
+
+    const processSignal = async (sig: any) => {
+      if (!sig || !sig.fromId || sig.fromId === myPeerId) return
+      if (sig.type === "offer") {
+        await handlersRef.current.handleReceiveOffer(sig.fromId, sig.payload)
+      } else if (sig.type === "answer") {
+        await handlersRef.current.handleReceiveAnswer(sig.fromId, sig.payload)
+      } else if (sig.type === "candidate") {
+        await handlersRef.current.handleReceiveCandidate(sig.fromId, sig.payload)
+      }
+    }
+
     eventSourceRef.current?.close()
+    sseConnectedRef.current = false
     const es = new EventSource(
-      `/api/arena/voice-grpc?action=stream&roomId=${encodeURIComponent(activeChannel.id)}&peerId=${encodeURIComponent(myPeerId)}`
+      `/api/arena/voice-fastapi?action=stream&roomId=${encodeURIComponent(roomId)}&peerId=${encodeURIComponent(myPeerId)}`
     )
     eventSourceRef.current = es
 
-    es.addEventListener("connected", () => {
-      setSignalingStatus("Online (gRPC Stream)")
+    es.addEventListener("connected", (e: MessageEvent) => {
+      sseConnectedRef.current = true
+      try {
+        const info = JSON.parse(e.data)
+        setSignalingStatus(info?.protocol?.includes("FastAPI") ? "Online (FastAPI HTTP/2)" : "Online (HTTP/2 Stream)")
+      } catch {
+        setSignalingStatus("Online (FastAPI HTTP/2)")
+      }
       setSignalingOk(true)
     })
 
     es.addEventListener("peers_snapshot", (e: MessageEvent) => {
       try {
         const data = JSON.parse(e.data)
-        if (!Array.isArray(data.peers)) return
-        const activeIds = new Set(data.peers.map((p: any) => p.id))
-        Object.keys(peerConns.current).forEach(pId => {
-          if (!activeIds.has(pId)) removePeerCleanup(pId)
-        })
-        setPeers(prev => {
-          const map = new Map(prev.map(p => [p.id, p]))
-          const next: Peer[] = []
-          data.peers.forEach((p: any) => {
-            const existing = map.get(p.id)
-            next.push({
-              id: p.id,
-              userId: p.userId,
-              name: p.name || "Student",
-              avatar: p.avatar || `https://api.dicebear.com/8.x/initials/svg?seed=${encodeURIComponent(p.name || "S")}`,
-              rank: p.rank || "Unranked",
-              isMuted: p.isMuted ?? existing?.isMuted ?? false,
-              isSpeaking: p.isSpeaking ?? existing?.isSpeaking ?? false,
-              iceState: peerConns.current[p.id]?.iceConnectionState || existing?.iceState,
-            })
-          })
-          return next
-        })
+        applyPeerList(data.peers, Date.now() - joinedAt > 2500)
       } catch {}
     })
 
     es.addEventListener("peer_joined", (e: MessageEvent) => {
       try {
         const { peer: u } = JSON.parse(e.data)
-        if (!u?.id) return
+        if (!u?.id || u.id === myPeerId) return
         setPeers(prev => {
           if (prev.some(p => p.id === u.id)) return prev
           return [...prev, {
@@ -507,11 +698,12 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
             avatar: u.avatar || `https://api.dicebear.com/8.x/initials/svg?seed=${encodeURIComponent(u.name || "S")}`,
             rank: u.rank || "Unranked",
             isMuted: Boolean(u.isMuted),
+            iceState: peerConns.current[u.id]?.iceConnectionState,
           }]
         })
-        createPC(u.id, false)
+        handlersRef.current.ensurePeerConnection(u.id)
         playSoundEffect("join", audioCtxRef.current)
-        fetchRoomMeta()
+        handlersRef.current.fetchRoomMeta()
       } catch {}
     })
 
@@ -519,9 +711,9 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
       try {
         const { peerId: leftId } = JSON.parse(e.data)
         if (!leftId) return
-        removePeerCleanup(leftId)
+        handlersRef.current.removePeerCleanup(leftId)
         playSoundEffect("leave", audioCtxRef.current)
-        fetchRoomMeta()
+        handlersRef.current.fetchRoomMeta()
       } catch {}
     })
 
@@ -537,54 +729,96 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
     es.addEventListener("signal", async (e: MessageEvent) => {
       try {
         const sig = JSON.parse(e.data)
-        if (sig.type === "offer") {
-          await handleReceiveOffer(sig.fromId, sig.payload)
-        } else if (sig.type === "answer") {
-          await handleReceiveAnswer(sig.fromId, sig.payload)
-        } else if (sig.type === "candidate") {
-          await handleReceiveCandidate(sig.fromId, sig.payload)
-        }
+        await processSignal(sig)
       } catch {}
     })
 
     es.onerror = () => {
-      setSignalingStatus("Reconnecting (gRPC Stream)")
+      sseConnectedRef.current = false
+      setSignalingStatus("Online (HTTP/2 Poll)")
     }
 
+    // Resilient polling fallback (handles serverless container isolation & SSE timeouts)
+    const runPoll = async () => {
+      if (cancelled || pollInFlight) return
+      pollInFlight = true
+      try {
+        const res = await fetch(
+          `/api/arena/voice-fastapi?action=poll&roomId=${encodeURIComponent(roomId)}&peerId=${encodeURIComponent(myPeerId)}`
+        )
+        if (!res.ok) return
+        const data = await res.json().catch(() => null)
+        if (!data?.success || cancelled) return
+        setSignalingOk(true)
+        if (!sseConnectedRef.current) {
+          setSignalingStatus(data?.protocol === "FastAPI-HTTP2" ? "Online (FastAPI HTTP/2)" : "Online (HTTP/2 Poll)")
+        }
+        if (Array.isArray(data.peers)) {
+          applyPeerList(data.peers, Date.now() - joinedAt > 2500)
+        }
+        if (Array.isArray(data.signals)) {
+          for (const sig of data.signals) {
+            if (cancelled) break
+            await processSignal(sig)
+          }
+        }
+      } catch {} finally {
+        pollInFlight = false
+      }
+    }
+
+    const pollInterval = setInterval(runPoll, 1500)
+
     return () => {
+      cancelled = true
+      sseConnectedRef.current = false
+      clearInterval(pollInterval)
       es.close()
       if (eventSourceRef.current === es) {
         eventSourceRef.current = null
       }
     }
-  }, [joined, activeChannel.id, myPeerId, createPC, fetchRoomMeta, handleReceiveAnswer, handleReceiveCandidate, handleReceiveOffer, removePeerCleanup])
+  }, [joined, activeChannel.id, myPeerId])
+
+  // Resume audio elements & Web Audio context on any pointer interaction while in call
+  useEffect(() => {
+    if (!joined) return
+    const onInteract = () => resumeAudioPlayback()
+    window.addEventListener("pointerdown", onInteract, { passive: true })
+    return () => window.removeEventListener("pointerdown", onInteract)
+  }, [joined, resumeAudioPlayback])
 
   // ── Audio Level Animation Loop ──────────────────────────────────────────────
   useEffect(() => {
     if (!joined) return
     let lastSpeakingSent = false
+    let lastSentAt = 0
 
     const tick = () => {
       const levels: Record<string, number> = {}
-      const myLevel = (localAnalyser.current && !isMuted && (!isPTT || pttActive)) ? getLevel(localAnalyser.current) : 0
+      const muted = isMutedRef.current
+      const ptt = isPTTRef.current
+      const pttOn = pttActiveRef.current
+      const myLevel = (localAnalyser.current && !muted && (!ptt || pttOn)) ? getLevel(localAnalyser.current) : 0
       levels[user.id] = myLevel
 
-      peers.forEach(p => {
+      peersRef.current.forEach(p => {
         levels[p.id] = remoteAnalysers.current[p.id] ? getLevel(remoteAnalysers.current[p.id]) : 0
       })
       setSpeakingLevels(levels)
 
-      // Broadcast speaking state if threshold crossed
+      // Broadcast speaking state if threshold crossed (throttled)
       const isSpeaking = myLevel > 18
-      if (isSpeaking !== lastSpeakingSent) {
+      const now = Date.now()
+      if (isSpeaking !== lastSpeakingSent && now - lastSentAt > 300) {
         lastSpeakingSent = isSpeaking
-        // Send via direct DataChannels to all connected peers with 0 latency
+        lastSentAt = now
         Object.values(dataChannelsRef.current).forEach(dc => {
           if (dc.readyState === "open") {
             try { dc.send(JSON.stringify({ type: "speaking", isSpeaking, level: myLevel })) } catch {}
           }
         })
-        fetch("/api/arena/voice-grpc", {
+        fetch("/api/arena/voice-fastapi", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -602,7 +836,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
 
     animFrameRef.current = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(animFrameRef.current)
-  }, [joined, peers, isMuted, isPTT, pttActive, user.id, myPeerId])
+  }, [joined, user.id, myPeerId])
 
   // ── gRPC Latency Ping ───────────────────────────────────────────────────────
   useEffect(() => {
@@ -610,7 +844,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
     const runPing = async () => {
       try {
         const sentAt = Date.now()
-        const res = await fetch("/api/arena/voice-grpc", {
+        const res = await fetch("/api/arena/voice-fastapi", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: "ping", sentAt }),
@@ -741,13 +975,17 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
 
   // ── Join Voice Room via gRPC ────────────────────────────────────────────────
   const handleJoin = async (channel = activeChannel) => {
+    if (joiningRef.current) return
+    joiningRef.current = true
     activeChannelRef.current = channel
     setStatus("connecting")
     setErrorMsg(null)
     stopMicTest()
 
     try {
-      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)()
+      const ctx = audioCtxRef.current && audioCtxRef.current.state !== "closed"
+        ? audioCtxRef.current
+        : new (window.AudioContext || (window as any).webkitAudioContext)()
       audioCtxRef.current = ctx
       if (ctx.state === "suspended") {
         await ctx.resume()
@@ -773,6 +1011,8 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
       localStreamRef.current = stream
       localAnalyser.current = createAnalyser(stream, ctx)
 
+      setIsMuted(false)
+      isMutedRef.current = false
       if (isPTT) {
         stream.getAudioTracks().forEach(t => { t.enabled = false })
       }
@@ -787,9 +1027,12 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
         })
       })
 
+      joinedRef.current = true
+      setJoined(true)
+
       // Join Voice Room via gRPC Gateway
       try {
-        const res = await fetch("/api/arena/voice-grpc", {
+        const res = await fetch("/api/arena/voice-fastapi", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -812,17 +1055,13 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
             avatar: u.avatar || `https://api.dicebear.com/8.x/initials/svg?seed=${encodeURIComponent(u.name || "S")}`,
             rank: u.rank || "Unranked",
             isMuted: Boolean(u.isMuted),
+            iceState: peerConns.current[u.id]?.iceConnectionState,
           })))
 
-          // Initiate WebRTC offer to each existing peer in room
+          // Deterministic WebRTC negotiation with each existing peer in room
           for (const p of data.peers) {
-            try {
-              const pc = createPC(p.id, true)
-              const offer = await pc.createOffer({ offerToReceiveAudio: true })
-              await pc.setLocalDescription(offer)
-              await sendSignal("offer", { targetId: p.id, offer })
-            } catch (err) {
-              console.error("[Voice gRPC] Initial offer error to peer:", p.id, err)
+            if (p?.id && p.id !== myPeerId) {
+              ensurePeerConnection(p.id)
             }
           }
         }
@@ -831,26 +1070,35 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
       }
 
       setStatus("connected")
-      setJoined(true)
       setErrorMsg(null)
       playSoundEffect("join", audioCtxRef.current)
       fetchRoomMeta()
     } catch (err: any) {
+      joinedRef.current = false
+      setJoined(false)
       const msg =
         err?.name === "NotAllowedError" ? "Microphone permission denied. Allow mic access in your browser." :
         err?.name === "NotFoundError"   ? "No microphone found. Please plug in or connect a microphone." :
                                           "Could not initialize audio device. Please check settings."
       setErrorMsg(msg)
       setStatus(err?.name === "NotAllowedError" ? "permission-denied" : "no-device")
+    } finally {
+      joiningRef.current = false
     }
   }
 
   // ── Leave Voice Room via gRPC ───────────────────────────────────────────────
   const handleLeave = useCallback(async () => {
+    joinedRef.current = false
     cancelAnimationFrame(animFrameRef.current)
     if (pingIntervalRef.current) clearInterval(pingIntervalRef.current)
     eventSourceRef.current?.close()
     eventSourceRef.current = null
+    sseConnectedRef.current = false
+
+    Object.values(iceRestartTimers.current).forEach(t => clearTimeout(t))
+    iceRestartTimers.current = {}
+    makingOfferRef.current = {}
 
     playSoundEffect("leave", audioCtxRef.current)
 
@@ -860,7 +1108,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
 
     Object.values(peerConns.current).forEach(pc => pc.close())
     peerConns.current = {}
-    Object.values(remoteAudios.current).forEach(a => { a.srcObject = null })
+    Object.values(remoteAudios.current).forEach(a => { a.pause(); a.srcObject = null })
     remoteAudios.current = {}
     gainNodes.current = {}
     remoteAnalysers.current = {}
@@ -868,7 +1116,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
     dataChannelsRef.current = {}
 
     try {
-      await fetch("/api/arena/voice-grpc", {
+      await fetch("/api/arena/voice-fastapi", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -884,6 +1132,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
     setJoined(false)
     setStatus("idle")
     setIsMuted(false)
+    isMutedRef.current = false
     setIsDeafened(false)
     setPttActive(false)
     setSpeakingLevels({})
@@ -894,8 +1143,10 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
 
   // ── Toggle Mute ─────────────────────────────────────────────────────────────
   const toggleMute = () => {
+    resumeAudioPlayback()
     if (!localStreamRef.current) return
-    const next = !isMuted
+    const next = !isMutedRef.current
+    isMutedRef.current = next
     setIsMuted(next)
     localStreamRef.current.getAudioTracks().forEach(t => { t.enabled = !next })
 
@@ -905,7 +1156,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
       }
     })
 
-    fetch("/api/arena/voice-grpc", {
+    fetch("/api/arena/voice-fastapi", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -916,18 +1167,6 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
       }),
     }).catch(() => {})
     playSoundEffect(next ? "mute" : "unmute", audioCtxRef.current)
-  }
-
-  // ── Switch Channel ──────────────────────────────────────────────────────────
-  const switchChannel = async (ch: Channel) => {
-    if (ch.id === activeChannel.id) return
-    if (joined) {
-      await handleLeave()
-    }
-    setMatchedPartner(null)
-    setMatchMode("group")
-    setActiveChannel(ch)
-    await handleJoin(ch)
   }
 
   // ── Cancel Random / 1v1 Voice Search ────────────────────────────────────────
@@ -950,16 +1189,63 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
       await fetch("/api/arena/voice-match", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "cancel", userId: user.id }),
+        body: JSON.stringify({ action: "cancel", userId: user.id, peerId: myPeerId }),
       })
     } catch {}
-  }, [stopMatchTimers, user.id])
+  }, [myPeerId, stopMatchTimers, user.id])
 
-  useEffect(() => {
-    return () => {
-      stopMatchTimers()
+  // ── Switch Channel ──────────────────────────────────────────────────────────
+  const switchChannel = async (ch: Channel) => {
+    if (ch.id === activeChannel.id) return
+    if (isMatchingVoice) {
+      await cancelVoiceMatch()
     }
-  }, [stopMatchTimers])
+    if (joined) {
+      await handleLeave()
+    }
+    setMatchedPartner(null)
+    setMatchMode("group")
+    setActiveChannel(ch)
+    await handleJoin(ch)
+  }
+
+  // Clean up mic, connections, and room presence on tab close or component unmount
+  useEffect(() => {
+    const sendBeaconLeave = () => {
+      if (!joinedRef.current) return
+      try {
+        fetch("/api/arena/voice-fastapi", {
+          method: "POST",
+          keepalive: true,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "leave",
+            peerId: myPeerId,
+            roomId: activeChannelRef.current.id,
+            userId: user.id,
+          }),
+        }).catch(() => {})
+      } catch {}
+    }
+
+    window.addEventListener("pagehide", sendBeaconLeave)
+    return () => {
+      window.removeEventListener("pagehide", sendBeaconLeave)
+      stopMatchTimers()
+      if (joinedRef.current) {
+        sendBeaconLeave()
+        localStreamRef.current?.getTracks().forEach(t => t.stop())
+        localStreamRef.current = null
+        Object.values(peerConns.current).forEach(pc => pc.close())
+        peerConns.current = {}
+        Object.values(remoteAudios.current).forEach(a => { a.pause(); a.srcObject = null })
+        remoteAudios.current = {}
+        eventSourceRef.current?.close()
+        eventSourceRef.current = null
+      }
+      stopMicTest()
+    }
+  }, [myPeerId, stopMatchTimers, user.id])
 
   // ── Start Random / 1v1 Voice Matchmaking ────────────────────────────────────
   const startVoiceMatch = async (mode: VoiceMatchMode, excludeUserId?: string) => {
@@ -983,8 +1269,8 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
         name: mode === "1v1" ? `1v1 Voice • ${partner.name}` : `Random Voice • ${partner.name}`,
         desc:
           mode === "1v1"
-            ? `Private 1v1 full-duplex gRPC voice duel with ${partner.name}`
-            : `Live random 1-on-1 voice conversation with ${partner.name}`,
+            ? `Private 1v1 full-duplex HTTP/2 FastAPI voice duel with ${partner.name}`
+            : `Live random 1-on-1 HTTP/2 FastAPI voice conversation with ${partner.name}`,
         emoji: mode === "1v1" ? "⚔️" : "🎲",
       }
       setActiveChannel(directChannel)
@@ -999,6 +1285,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
           action: "enqueue",
           mode,
           userId: user.id,
+          peerId: myPeerId,
           name: user.name,
           avatar: user.avatar,
           rank: user.arenaRank || "Unranked",
@@ -1039,6 +1326,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
               action: "poll",
               mode,
               userId: user.id,
+              peerId: myPeerId,
               name: user.name,
               avatar: user.avatar,
               rank: user.arenaRank || "Unranked",
@@ -1080,7 +1368,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
       isCustom: true,
       createdBy: user.name,
     }
-    fetch("/api/arena/voice-grpc", {
+    fetch("/api/arena/voice-fastapi", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action: "create-room", room: roomObj }),
@@ -1114,7 +1402,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <Badge className="bg-cyan-500/20 text-cyan-300 border-cyan-400/40 text-[10px] font-black uppercase">
-                MULTI-USER gRPC VOICE CONNECT
+                MULTI-USER HTTP/2 FASTAPI VOICE
               </Badge>
               {matchedPartner && joined && (
                 <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-400/40 text-[10px] font-black">
@@ -1604,7 +1892,7 @@ export function VoiceRoom({ user, initialMatchMode = null }: VoiceRoomProps) {
           <div className="arena-card p-4 space-y-3 border-2 border-white/10 rounded-3xl bg-black/40">
             <h3 className="text-white/60 font-black text-[10px] uppercase tracking-widest">WebRTC Diagnostics</h3>
             <div className="space-y-2 text-xs">
-              <InfoRow label="Protocol" value="gRPC Signaling + WebRTC" icon={<Wifi className="w-3.5 h-3.5" />} ok />
+              <InfoRow label="Protocol" value="HTTP/2 + FastAPI + WebRTC" icon={<Wifi className="w-3.5 h-3.5" />} ok />
               <InfoRow
                 label="Signaling Gateway"
                 value={signalingStatus}

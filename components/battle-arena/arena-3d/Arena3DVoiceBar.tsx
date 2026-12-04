@@ -39,9 +39,20 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
   const peerIdRef = useRef(`v3d_${user.id}_${Math.random().toString(36).slice(2, 7)}`)
   const localStreamRef = useRef<MediaStream | null>(null)
   const eventSourceRef = useRef<EventSource | null>(null)
+  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const pcsRef = useRef<Map<string, RTCPeerConnection>>(new Map())
   const audiosRef = useRef<Map<string, HTMLAudioElement>>(new Map())
   const pendingRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map())
+  const peerIdsRef = useRef<Set<string>>(new Set())
+  const isDeafenedRef = useRef(false)
+  useEffect(() => {
+    isDeafenedRef.current = isDeafened
+  }, [isDeafened])
+
+  const syncPeerIds = useCallback((ids: string[]) => {
+    peerIdsRef.current = new Set(ids.filter((id) => id && id !== peerIdRef.current))
+    setPeerCount(peerIdsRef.current.size)
+  }, [])
 
   const channelId =
     teamMode === "team" && voiceScope === "team" ? `a3d_voice_${roomId}_${team}` : `a3d_voice_${roomId}`
@@ -49,7 +60,7 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
   const sendSignal = useCallback(
     async (type: string, targetId: string, payload: any) => {
       try {
-        await fetch("/api/arena/voice-grpc", {
+        await fetch("/api/arena/voice-fastapi", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -81,16 +92,17 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
         if (!a) {
           a = new Audio()
           a.autoplay = true
+          ;(a as any).playsInline = true
           audiosRef.current.set(targetId, a)
         }
         a.srcObject = e.streams[0] || new MediaStream([e.track])
-        a.muted = isDeafened
+        a.muted = isDeafenedRef.current
         a.play().catch(() => {})
       }
       pcsRef.current.set(targetId, pc)
       return pc
     },
-    [isDeafened, sendSignal]
+    [sendSignal]
   )
 
   const flushCandidates = async (targetId: string, pc: RTCPeerConnection) => {
@@ -104,6 +116,10 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
   }
 
   const leaveVoice = useCallback(async () => {
+    if (pollIntervalRef.current) {
+      clearInterval(pollIntervalRef.current)
+      pollIntervalRef.current = null
+    }
     eventSourceRef.current?.close()
     eventSourceRef.current = null
     localStreamRef.current?.getTracks().forEach((t) => t.stop())
@@ -115,9 +131,11 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
       a.srcObject = null
     })
     audiosRef.current.clear()
+    peerIdsRef.current.clear()
     try {
-      await fetch("/api/arena/voice-grpc", {
+      await fetch("/api/arena/voice-fastapi", {
         method: "POST",
+        keepalive: true,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "leave", roomId: channelId, peerId: peerIdRef.current, userId: user.id }),
       })
@@ -135,7 +153,7 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
       })
       localStreamRef.current = stream
 
-      const res = await fetch("/api/arena/voice-grpc", {
+      const res = await fetch("/api/arena/voice-fastapi", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -150,43 +168,39 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
       })
       const data = await res.json().catch(() => null)
       const peers: any[] = data?.peers || []
-      setPeerCount(peers.length)
+      syncPeerIds(peers.map((p: any) => p.id))
 
-      const es = new EventSource(
-        `/api/arena/voice-grpc?action=stream&roomId=${encodeURIComponent(channelId)}&peerId=${encodeURIComponent(peerIdRef.current)}`
-      )
-      eventSourceRef.current = es
+      const ensureOffer = async (targetId: string) => {
+        if (!targetId || targetId === peerIdRef.current || pcsRef.current.has(targetId)) return
+        const pc = createPC(targetId)
+        if (peerIdRef.current > targetId) {
+          try {
+            const offer = await pc.createOffer({ offerToReceiveAudio: true })
+            await pc.setLocalDescription(offer)
+            await sendSignal("offer", targetId, offer)
+          } catch {}
+        }
+      }
 
-      es.addEventListener("peers_snapshot", (e: MessageEvent) => {
+      const handleIncomingSignal = async (sig: any) => {
         try {
-          const d = JSON.parse(e.data)
-          if (Array.isArray(d.peers)) setPeerCount(d.peers.length)
-        } catch {}
-      })
-      es.addEventListener("peer_joined", () => setPeerCount((c) => c + 1))
-      es.addEventListener("peer_left", (e: MessageEvent) => {
-        try {
-          const { peerId } = JSON.parse(e.data)
-          pcsRef.current.get(peerId)?.close()
-          pcsRef.current.delete(peerId)
-          audiosRef.current.get(peerId)?.pause()
-          audiosRef.current.delete(peerId)
-          setPeerCount((c) => Math.max(0, c - 1))
-        } catch {}
-      })
-      es.addEventListener("signal", async (e: MessageEvent) => {
-        try {
-          const sig = JSON.parse(e.data)
+          if (!sig?.fromId || sig.fromId === peerIdRef.current) return
           const pc = createPC(sig.fromId)
           if (sig.type === "offer") {
+            if (pc.signalingState !== "stable") {
+              if (peerIdRef.current > sig.fromId) return
+              await pc.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit)
+            }
             await pc.setRemoteDescription(new RTCSessionDescription(sig.payload))
             await flushCandidates(sig.fromId, pc)
             const ans = await pc.createAnswer()
             await pc.setLocalDescription(ans)
             await sendSignal("answer", sig.fromId, ans)
           } else if (sig.type === "answer") {
-            await pc.setRemoteDescription(new RTCSessionDescription(sig.payload))
-            await flushCandidates(sig.fromId, pc)
+            if (pc.signalingState === "have-local-offer") {
+              await pc.setRemoteDescription(new RTCSessionDescription(sig.payload))
+              await flushCandidates(sig.fromId, pc)
+            }
           } else if (sig.type === "candidate") {
             if (pc.remoteDescription) {
               await pc.addIceCandidate(new RTCIceCandidate(sig.payload)).catch(() => {})
@@ -197,21 +211,99 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
             }
           }
         } catch {}
+      }
+
+      const es = new EventSource(
+        `/api/arena/voice-fastapi?action=stream&roomId=${encodeURIComponent(channelId)}&peerId=${encodeURIComponent(peerIdRef.current)}`
+      )
+      eventSourceRef.current = es
+
+      es.addEventListener("peers_snapshot", (e: MessageEvent) => {
+        try {
+          const d = JSON.parse(e.data)
+          if (Array.isArray(d.peers)) {
+            syncPeerIds(d.peers.map((p: any) => p.id))
+            d.peers.forEach((p: any) => ensureOffer(p.id))
+          }
+        } catch {}
+      })
+      es.addEventListener("peer_joined", (e: MessageEvent) => {
+        try {
+          const { peer } = JSON.parse(e.data)
+          if (peer?.id && peer.id !== peerIdRef.current) {
+            peerIdsRef.current.add(peer.id)
+            setPeerCount(peerIdsRef.current.size)
+            ensureOffer(peer.id)
+          }
+        } catch {}
+      })
+      es.addEventListener("peer_left", (e: MessageEvent) => {
+        try {
+          const { peerId } = JSON.parse(e.data)
+          if (peerId) {
+            peerIdsRef.current.delete(peerId)
+            setPeerCount(peerIdsRef.current.size)
+          }
+          pcsRef.current.get(peerId)?.close()
+          pcsRef.current.delete(peerId)
+          audiosRef.current.get(peerId)?.pause()
+          audiosRef.current.delete(peerId)
+        } catch {}
+      })
+      es.addEventListener("signal", async (e: MessageEvent) => {
+        try {
+          await handleIncomingSignal(JSON.parse(e.data))
+        } catch {}
       })
 
       for (const p of peers) {
-        const pc = createPC(p.id)
-        const offer = await pc.createOffer({ offerToReceiveAudio: true })
-        await pc.setLocalDescription(offer)
-        await sendSignal("offer", p.id, offer)
+        await ensureOffer(p.id)
       }
+
+      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current)
+      let pollBusy = false
+      pollIntervalRef.current = setInterval(async () => {
+        if (pollBusy) return
+        pollBusy = true
+        try {
+          const pollRes = await fetch(
+            `/api/arena/voice-fastapi?action=poll&roomId=${encodeURIComponent(channelId)}&peerId=${encodeURIComponent(peerIdRef.current)}`
+          )
+          const pollData = await pollRes.json().catch(() => null)
+          if (!pollData?.success) return
+          if (Array.isArray(pollData.peers)) {
+            syncPeerIds(pollData.peers.map((p: any) => p.id))
+            for (const p of pollData.peers) {
+              await ensureOffer(p.id)
+            }
+          }
+          if (Array.isArray(pollData.signals)) {
+            for (const sig of pollData.signals) {
+              await handleIncomingSignal(sig)
+            }
+          }
+        } catch {} finally {
+          pollBusy = false
+        }
+      }, 1800)
 
       setJoined(true)
       setStatusText("Full-Duplex Live")
     } catch {
       setStatusText("Mic Denied")
     }
-  }, [channelId, createPC, sendSignal, user.avatar, user.id, user.name])
+  }, [channelId, createPC, sendSignal, syncPeerIds, user.avatar, user.id, user.name])
+
+  useEffect(() => {
+    if (!joined) return
+    const resume = () => {
+      audiosRef.current.forEach((a) => {
+        if (a.paused && a.srcObject) a.play().catch(() => {})
+      })
+    }
+    window.addEventListener("pointerdown", resume, { passive: true })
+    return () => window.removeEventListener("pointerdown", resume)
+  }, [joined])
 
   useEffect(() => {
     return () => {
@@ -225,6 +317,16 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
     localStreamRef.current?.getAudioTracks().forEach((t) => {
       t.enabled = !next
     })
+    fetch("/api/arena/voice-fastapi", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "peer-state",
+        roomId: channelId,
+        peerId: peerIdRef.current,
+        isMuted: next,
+      }),
+    }).catch(() => {})
   }
 
   const toggleDeafen = () => {

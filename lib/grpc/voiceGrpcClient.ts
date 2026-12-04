@@ -1,3 +1,4 @@
+import fs from "fs";
 import path from "path";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
@@ -7,12 +8,24 @@ const DEFAULT_GRPC_TARGET = process.env.VOICE_GRPC_URL || "127.0.0.1:50051";
 
 let cachedClient: any = null;
 let serverBootAttempted = false;
+let grpcUnavailable = false;
 
-async function ensureLocalGrpcServer(): Promise<void> {
-  if (serverBootAttempted) return;
+export function hasLocalVoiceStream(targetPeerId: string): boolean {
+  const state = (globalThis as any).__auraVoiceGrpcState;
+  const entry = state?.streams?.get?.(targetPeerId);
+  return Boolean(entry && entry.call && !entry.call.cancelled && !entry.call.destroyed);
+}
+
+async function ensureLocalGrpcServer(): Promise<boolean> {
+  if (grpcUnavailable) return false;
+  if (!fs.existsSync(PROTO_PATH)) {
+    grpcUnavailable = true;
+    return false;
+  }
+  if (serverBootAttempted) return true;
   if (process.env.VOICE_GRPC_URL && !process.env.VOICE_GRPC_URL.startsWith("127.0.0.1") && !process.env.VOICE_GRPC_URL.startsWith("localhost")) {
     serverBootAttempted = true;
-    return;
+    return true;
   }
 
   serverBootAttempted = true;
@@ -23,8 +36,10 @@ async function ensureLocalGrpcServer(): Promise<void> {
     if (typeof startFn === "function") {
       await startFn(process.env.VOICE_GRPC_ADDR || "0.0.0.0:50051");
     }
+    return true;
   } catch (err) {
     console.warn("[Voice gRPC Client] Local server bootstrap warning:", (err as Error)?.message || err);
+    return false;
   }
 }
 
@@ -50,9 +65,12 @@ function getClient(): any {
 
 function unaryCall<TReq, TRes>(methodName: string, request: TReq): Promise<TRes> {
   return new Promise(async (resolve, reject) => {
-    await ensureLocalGrpcServer();
+    const ok = await ensureLocalGrpcServer();
+    if (!ok) {
+      return reject(new Error("gRPC proto unavailable in this runtime"));
+    }
     const client = getClient();
-    const deadline = new Date(Date.now() + 5000);
+    const deadline = new Date(Date.now() + 2500);
 
     client[methodName](request, { deadline }, (err: grpc.ServiceError | null, response: TRes) => {
       if (err) {
@@ -149,8 +167,9 @@ export async function grpcPing(sent_at: number) {
   return unaryCall<{ sent_at: number }, { sent_at: number; server_time: number }>("Ping", { sent_at });
 }
 
-export async function openGrpcSignalStream(room_id: string, peer_id: string) {
-  await ensureLocalGrpcServer();
+export async function openGrpcSignalStream(room_id: string, peer_id: string): Promise<grpc.ClientReadableStream<any> | null> {
+  const ok = await ensureLocalGrpcServer();
+  if (!ok) return null;
   const client = getClient();
   return client.StreamSignals({ room_id, peer_id }) as grpc.ClientReadableStream<any>;
 }

@@ -33,6 +33,13 @@ interface ServerFighter extends FighterState {
   };
 }
 
+interface LiveRoomEvent {
+  id: string;
+  type: string;
+  data: any;
+  ts: number;
+}
+
 interface LiveRoom {
   roomId: string;
   roomCode: string;
@@ -51,6 +58,7 @@ interface LiveRoom {
   winnerTeam: "alpha" | "beta" | "solo" | null;
   isDraw: boolean;
   winReason: string | null;
+  events: LiveRoomEvent[];
   inviteLink: string;
   startedAt: number | null;
   endedAt: number | null;
@@ -89,12 +97,102 @@ function broadcastRoomEvent(roomId: string, event: string, data: any) {
   }
 }
 
+function emitRoomEvent(room: LiveRoom, event: string, data: any) {
+  if (!Array.isArray(room.events)) room.events = [];
+  const ts = Date.now();
+  const ev: LiveRoomEvent = {
+    id: `${event}_${ts}_${Math.random().toString(36).slice(2, 7)}`,
+    type: event,
+    data,
+    ts,
+  };
+  room.events.push(ev);
+  if (room.events.length > 35) {
+    room.events = room.events.slice(-35);
+  }
+  broadcastRoomEvent(room.roomId, event, data);
+}
+
+async function saveRoomToDb(room: LiveRoom): Promise<void> {
+  try {
+    await dbConnect();
+    await Arena3DRoom.updateOne(
+      { roomId: room.roomId },
+      {
+        $set: {
+          roomId: room.roomId,
+          roomCode: room.roomCode,
+          isPrivate: room.isPrivate,
+          hostPlayerId: room.hostPlayerId,
+          hostUserId: room.hostUserId,
+          hostName: room.hostName,
+          status: room.status,
+          countdownSeconds: room.countdownSeconds,
+          matchTimerSeconds: room.matchTimerSeconds,
+          rules: room.rules,
+          players: room.players,
+          spectators: Array.from(room.spectators),
+          winnerId: room.winnerId,
+          winnerName: room.winnerName,
+          winnerTeam: room.winnerTeam,
+          isDraw: room.isDraw,
+          winReason: room.winReason,
+          events: (room.events || []).slice(-35),
+          inviteLink: room.inviteLink,
+          playerCount: room.players.length,
+          startedAt: room.startedAt,
+          endedAt: room.endedAt,
+          lastSecondTick: room.lastSecondTick,
+          lastBotTick: room.lastBotTick,
+        },
+      },
+      { upsert: true }
+    );
+  } catch (err) {
+    console.warn("[Arena3D Live] DB save warning:", (err as Error)?.message || err);
+  }
+}
+
+function hydrateRoomDoc(doc: any): LiveRoom {
+  const existing = getStore().rooms.get(doc.roomId);
+  const hydrated: LiveRoom = {
+    roomId: doc.roomId,
+    roomCode: doc.roomCode,
+    isPrivate: Boolean(doc.isPrivate),
+    hostPlayerId: doc.hostPlayerId || (doc.players?.[0]?.playerId) || `p3d_${doc.hostUserId}`,
+    hostUserId: doc.hostUserId,
+    hostName: doc.hostName || "Host",
+    status: doc.status || "waiting",
+    countdownSeconds: typeof doc.countdownSeconds === "number" ? doc.countdownSeconds : (doc.rules?.countdownSeconds || 10),
+    matchTimerSeconds: typeof doc.matchTimerSeconds === "number" ? doc.matchTimerSeconds : (doc.rules?.matchDurationSeconds || 180),
+    rules: sanitizeRules(doc.rules),
+    players: Array.isArray(doc.players) ? doc.players : [],
+    spectators: new Set(Array.isArray(doc.spectators) ? doc.spectators : []),
+    winnerId: doc.winnerId || null,
+    winnerName: doc.winnerName || null,
+    winnerTeam: doc.winnerTeam || null,
+    isDraw: Boolean(doc.isDraw),
+    winReason: doc.winReason || null,
+    events: Array.isArray(doc.events) ? doc.events : [],
+    inviteLink: doc.inviteLink || `/?step=arena&tab=arena-3d&roomCode=${doc.roomCode}&roomId=${doc.roomId}`,
+    startedAt: doc.startedAt || null,
+    endedAt: doc.endedAt || null,
+    lastSecondTick: doc.lastSecondTick || Date.now(),
+    lastBotTick: doc.lastBotTick || Date.now(),
+    createdAt: doc.createdAt ? new Date(doc.createdAt).getTime() : Date.now(),
+    matchPersisted: Boolean(existing?.matchPersisted || doc.status === "finished"),
+  };
+  getStore().rooms.set(hydrated.roomId, hydrated);
+  return hydrated;
+}
+
 function serializeRoom(room: LiveRoom) {
   return {
     roomId: room.roomId,
     roomCode: room.roomCode,
     isPrivate: room.isPrivate,
     hostPlayerId: room.hostPlayerId,
+    hostUserId: room.hostUserId,
     status: room.status,
     countdownSeconds: room.countdownSeconds,
     matchTimerSeconds: room.matchTimerSeconds,
@@ -322,9 +420,10 @@ function finishMatch(room: LiveRoom, outcome: ReturnType<typeof resolveWinnerByR
     rankings,
   };
 
-  broadcastRoomEvent(room.roomId, "match_end", summary);
-  broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
+  emitRoomEvent(room, "match_end", summary);
+  emitRoomEvent(room, "room_state", serializeRoom(room));
   persistFinishedMatch(room, summary);
+  saveRoomToDb(room);
 
   setTimeout(() => {
     const { rooms, listeners } = getStore();
@@ -352,7 +451,7 @@ function executeAttack(room: LiveRoom, attacker: ServerFighter, type: AttackType
   attacker.action = type;
   attacker.actionUntil = now + spec.animMs;
 
-  broadcastRoomEvent(room.roomId, "attack_fx", {
+  emitRoomEvent(room, "attack_fx", {
     attackerId: attacker.playerId,
     type,
     x: attacker.x,
@@ -387,7 +486,7 @@ function executeAttack(room: LiveRoom, attacker: ServerFighter, type: AttackType
       target.actionUntil = now + 220;
     }
 
-    broadcastRoomEvent(room.roomId, "hit", {
+    emitRoomEvent(room, "hit", {
       id: `hit_${now}_${Math.random().toString(36).slice(2, 6)}`,
       attackerId: attacker.playerId,
       attackerName: attacker.name,
@@ -413,7 +512,7 @@ function executeAttack(room: LiveRoom, attacker: ServerFighter, type: AttackType
       target.eliminatedAt = now;
       attacker.kills += 1;
 
-      broadcastRoomEvent(room.roomId, "elimination", {
+      emitRoomEvent(room, "elimination", {
         targetId: target.playerId,
         targetName: target.name,
         attackerId: attacker.playerId,
@@ -446,8 +545,123 @@ function startCountdown(room: LiveRoom) {
   room.status = "countdown";
   room.countdownSeconds = room.rules.countdownSeconds;
   room.lastSecondTick = Date.now();
-  broadcastRoomEvent(room.roomId, "countdown", { seconds: room.countdownSeconds });
-  broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
+  emitRoomEvent(room, "countdown", { seconds: room.countdownSeconds });
+  emitRoomEvent(room, "room_state", serializeRoom(room));
+}
+
+function advanceRoomSimulation(room: LiveRoom, now = Date.now()): boolean {
+  let changed = false;
+
+  if (room.status === "countdown") {
+    if (now - room.lastSecondTick >= 1000) {
+      const elapsedSec = Math.max(1, Math.floor((now - room.lastSecondTick) / 1000));
+      room.lastSecondTick = now;
+      room.countdownSeconds -= elapsedSec;
+      changed = true;
+      if (room.countdownSeconds <= 0) {
+        room.status = "active";
+        room.startedAt = now;
+        room.lastBotTick = now;
+        room.matchTimerSeconds = room.rules.matchDurationSeconds;
+        room.players.forEach((p, idx) => {
+          const sp = ARENA_3D_RULES.SPAWN_POINTS[idx % ARENA_3D_RULES.SPAWN_POINTS.length];
+          p.x = sp.x;
+          p.y = 0;
+          p.z = sp.z;
+          p.rotY = sp.rotY;
+          p.hp = room.rules.startingHp;
+          p.maxHp = room.rules.startingHp;
+          p.energy = ARENA_3D_RULES.MAX_ENERGY;
+          p.status = "playing";
+          p.action = "idle";
+          p.eliminated = false;
+        });
+        emitRoomEvent(room, "match_start", serializeRoom(room));
+      } else {
+        emitRoomEvent(room, "countdown", { seconds: room.countdownSeconds });
+      }
+      broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
+    }
+  } else if (room.status === "active") {
+    const dtBot = Math.min(0.25, Math.max(0.016, (now - room.lastBotTick) / 1000));
+    if (now - room.lastBotTick >= 70) {
+      room.lastBotTick = now;
+      changed = true;
+
+      const alive = room.players.filter((p) => !p.eliminated && p.hp > 0);
+      for (const p of room.players) {
+        if (p.eliminated) continue;
+        p.energy = clampEnergy(p.energy + ARENA_3D_RULES.ENERGY_REGEN_PER_SEC * dtBot);
+        if (p.actionUntil > 0 && now > p.actionUntil && p.action !== "defeat") {
+          p.action = p.isBlocking ? "block" : "idle";
+          p.actionUntil = 0;
+        }
+
+        if (p.isBot && room.status === "active") {
+          const meta = p.botMeta || { lastDodgeAt: 0, strafeDir: 1, nextDecisionAt: 0 };
+          p.botMeta = meta;
+          const targets = alive.filter(
+            (t) => t.playerId !== p.playerId && (room.rules.teamMode !== "team" || t.team !== p.team)
+          );
+          if (targets.length > 0) {
+            let nearest = targets[0];
+            let minD = Math.hypot(nearest.x - p.x, nearest.z - p.z);
+            for (const t of targets.slice(1)) {
+              const d = Math.hypot(t.x - p.x, t.z - p.z);
+              if (d < minD) {
+                minD = d;
+                nearest = t;
+              }
+            }
+            const dx = nearest.x - p.x;
+            const dz = nearest.z - p.z;
+            p.rotY = Math.atan2(dx, dz);
+
+            if (now > meta.nextDecisionAt) {
+              meta.nextDecisionAt = now + 500 + Math.random() * 500;
+              if (Math.random() < 0.25) meta.strafeDir *= -1;
+              p.isBlocking = minD < 3.2 && nearest.action !== "idle" && Math.random() < 0.3;
+            }
+
+            if (minD > 2.3) {
+              const spd = minD > 6 ? ARENA_3D_RULES.RUN_SPEED * 0.85 : ARENA_3D_RULES.WALK_SPEED;
+              const pos = resolveArenaCollisions(
+                p.x + (dx / Math.max(0.01, minD)) * spd * dtBot,
+                p.z + (dz / Math.max(0.01, minD)) * spd * dtBot
+              );
+              p.x = pos.x;
+              p.z = pos.z;
+              if (now > p.actionUntil) p.action = spd > 7 ? "run" : "walk";
+            } else if (!p.isBlocking) {
+              if (p.energy >= room.rules.specialEnergyCost && Math.random() < 0.25) {
+                executeAttack(room, p, "special");
+              } else if (Math.random() < 0.45) {
+                executeAttack(room, p, "kick");
+              } else {
+                executeAttack(room, p, "punch");
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (now - room.lastSecondTick >= 1000) {
+      const elapsedSec = Math.max(1, Math.floor((now - room.lastSecondTick) / 1000));
+      room.lastSecondTick = now;
+      room.matchTimerSeconds = Math.max(0, room.matchTimerSeconds - elapsedSec);
+      changed = true;
+      if (room.matchTimerSeconds <= 0) {
+        finishMatch(room, resolveWinnerByRules(room.players, room.rules.teamMode));
+      }
+    }
+
+    if (changed) {
+      broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
+    }
+  }
+
+  return changed;
 }
 
 function ensureRoomTicker() {
@@ -458,112 +672,12 @@ function ensureRoomTicker() {
   const timer = setInterval(() => {
     const now = Date.now();
     for (const [roomId, room] of store.rooms.entries()) {
-      // Remove abandoned empty waiting rooms after 10 minutes
       if (room.players.length === 0 && now - room.createdAt > 10 * 60 * 1000) {
         store.rooms.delete(roomId);
         store.listeners.delete(roomId);
         continue;
       }
-
-      if (room.status === "countdown") {
-        if (now - room.lastSecondTick >= 1000) {
-          room.lastSecondTick = now;
-          room.countdownSeconds -= 1;
-          if (room.countdownSeconds <= 0) {
-            room.status = "active";
-            room.startedAt = now;
-            room.matchTimerSeconds = room.rules.matchDurationSeconds;
-            room.players.forEach((p, idx) => {
-              const sp = ARENA_3D_RULES.SPAWN_POINTS[idx % ARENA_3D_RULES.SPAWN_POINTS.length];
-              p.x = sp.x;
-              p.y = 0;
-              p.z = sp.z;
-              p.rotY = sp.rotY;
-              p.hp = room.rules.startingHp;
-              p.maxHp = room.rules.startingHp;
-              p.energy = ARENA_3D_RULES.MAX_ENERGY;
-              p.status = "playing";
-              p.action = "idle";
-              p.eliminated = false;
-            });
-            broadcastRoomEvent(roomId, "match_start", serializeRoom(room));
-          } else {
-            broadcastRoomEvent(roomId, "countdown", { seconds: room.countdownSeconds });
-          }
-          broadcastRoomEvent(roomId, "room_state", serializeRoom(room));
-        }
-      } else if (room.status === "active") {
-        const dtBot = Math.min(0.15, (now - room.lastBotTick) / 1000);
-        room.lastBotTick = now;
-
-        // Energy regen, action expiry & server-side AI bots if present
-        const alive = room.players.filter((p) => !p.eliminated && p.hp > 0);
-        for (const p of room.players) {
-          if (p.eliminated) continue;
-          p.energy = clampEnergy(p.energy + ARENA_3D_RULES.ENERGY_REGEN_PER_SEC * dtBot);
-          if (p.actionUntil > 0 && now > p.actionUntil && p.action !== "defeat") {
-            p.action = p.isBlocking ? "block" : "idle";
-            p.actionUntil = 0;
-          }
-
-          if (p.isBot && room.status === "active") {
-            const meta = p.botMeta || { lastDodgeAt: 0, strafeDir: 1, nextDecisionAt: 0 };
-            p.botMeta = meta;
-            const targets = alive.filter(
-              (t) => t.playerId !== p.playerId && (room.rules.teamMode !== "team" || t.team !== p.team)
-            );
-            if (targets.length > 0) {
-              let nearest = targets[0];
-              let minD = Math.hypot(nearest.x - p.x, nearest.z - p.z);
-              for (const t of targets.slice(1)) {
-                const d = Math.hypot(t.x - p.x, t.z - p.z);
-                if (d < minD) {
-                  minD = d;
-                  nearest = t;
-                }
-              }
-              const dx = nearest.x - p.x;
-              const dz = nearest.z - p.z;
-              p.rotY = Math.atan2(dx, dz);
-
-              if (now > meta.nextDecisionAt) {
-                meta.nextDecisionAt = now + 500 + Math.random() * 500;
-                if (Math.random() < 0.25) meta.strafeDir *= -1;
-                p.isBlocking = minD < 3.2 && nearest.action !== "idle" && Math.random() < 0.3;
-              }
-
-              if (minD > 2.3) {
-                const spd = minD > 6 ? ARENA_3D_RULES.RUN_SPEED * 0.85 : ARENA_3D_RULES.WALK_SPEED;
-                const pos = resolveArenaCollisions(
-                  p.x + (dx / Math.max(0.01, minD)) * spd * dtBot,
-                  p.z + (dz / Math.max(0.01, minD)) * spd * dtBot
-                );
-                p.x = pos.x;
-                p.z = pos.z;
-                if (now > p.actionUntil) p.action = spd > 7 ? "run" : "walk";
-              } else if (!p.isBlocking) {
-                if (p.energy >= room.rules.specialEnergyCost && Math.random() < 0.25) {
-                  executeAttack(room, p, "special");
-                } else if (Math.random() < 0.45) {
-                  executeAttack(room, p, "kick");
-                } else {
-                  executeAttack(room, p, "punch");
-                }
-              }
-            }
-          }
-        }
-
-        if (now - room.lastSecondTick >= 1000) {
-          room.lastSecondTick = now;
-          room.matchTimerSeconds = Math.max(0, room.matchTimerSeconds - 1);
-          if (room.matchTimerSeconds <= 0) {
-            finishMatch(room, resolveWinnerByRules(room.players, room.rules.teamMode));
-          }
-        }
-
-        broadcastRoomEvent(roomId, "room_state", serializeRoom(room));
-      }
+      advanceRoomSimulation(room, now);
     }
   }, 100);
 
@@ -572,55 +686,38 @@ function ensureRoomTicker() {
   }
 }
 
-async function resolveRoom(roomId?: string | null, roomCode?: string | null): Promise<LiveRoom | null> {
+async function resolveRoom(roomId?: string | null, roomCode?: string | null, preferDb = false): Promise<LiveRoom | null> {
   const { rooms } = getStore();
-  if (roomId && rooms.has(roomId)) {
-    return rooms.get(roomId)!;
-  }
-  if (roomCode) {
-    const norm = roomCode.trim().toUpperCase();
-    for (const r of rooms.values()) {
-      if (r.roomCode === norm) return r;
+  const normCode = roomCode ? roomCode.trim().toUpperCase() : "";
+
+  if (!preferDb) {
+    if (roomId && rooms.has(roomId)) {
+      return rooms.get(roomId)!;
+    }
+    if (normCode) {
+      for (const r of rooms.values()) {
+        if (r.roomCode === normCode) return r;
+      }
     }
   }
 
-  // Rehydrate from MongoDB if server restarted cleanly while room link is still valid
-  if (roomId || roomCode) {
+  if (roomId || normCode) {
     try {
       await dbConnect();
-      const query: any = roomId ? { roomId } : { roomCode: roomCode?.trim().toUpperCase() };
+      const query: any = roomId ? { roomId } : { roomCode: normCode };
       const doc: any = await Arena3DRoom.findOne(query).lean();
-      if (doc && doc.status !== "finished") {
-        const rehydrated: LiveRoom = {
-          roomId: doc.roomId,
-          roomCode: doc.roomCode,
-          isPrivate: Boolean(doc.isPrivate),
-          hostPlayerId: `p3d_${doc.hostUserId}`,
-          hostUserId: doc.hostUserId,
-          hostName: doc.hostName || "Host",
-          status: "waiting",
-          countdownSeconds: doc.rules?.countdownSeconds || 10,
-          matchTimerSeconds: doc.rules?.matchDurationSeconds || 180,
-          rules: sanitizeRules(doc.rules),
-          players: [],
-          spectators: new Set(),
-          winnerId: null,
-          winnerName: null,
-          winnerTeam: null,
-          isDraw: false,
-          winReason: null,
-          inviteLink: doc.inviteLink || `/?step=arena&tab=arena-3d&roomCode=${doc.roomCode}&roomId=${doc.roomId}`,
-          startedAt: null,
-          endedAt: null,
-          lastSecondTick: Date.now(),
-          lastBotTick: Date.now(),
-          createdAt: Date.now(),
-          matchPersisted: false,
-        };
-        rooms.set(rehydrated.roomId, rehydrated);
-        return rehydrated;
+      if (doc) {
+        return hydrateRoomDoc(doc);
       }
     } catch {}
+  }
+
+  // Fallback to in-memory cache if DB was offline
+  if (roomId && rooms.has(roomId)) return rooms.get(roomId)!;
+  if (normCode) {
+    for (const r of rooms.values()) {
+      if (r.roomCode === normCode) return r;
+    }
   }
 
   return null;
@@ -628,109 +725,194 @@ async function resolveRoom(roomId?: string | null, roomCode?: string | null): Pr
 
 export async function GET(req: NextRequest) {
   try {
-  ensureRoomTicker();
-  const { searchParams } = new URL(req.url);
-  const action = searchParams.get("action") || "rooms";
-  const roomId = searchParams.get("roomId");
-  const roomCode = searchParams.get("roomCode");
+    ensureRoomTicker();
+    const { searchParams } = new URL(req.url);
+    const action = searchParams.get("action") || "rooms";
+    const roomId = searchParams.get("roomId");
+    const roomCode = searchParams.get("roomCode");
 
-  if (action === "rooms") {
-    const { rooms } = getStore();
-    const list = Array.from(rooms.values())
-      .filter((r) => !r.isPrivate && (r.status === "waiting" || r.status === "active"))
-      .map((r) => ({
-        roomId: r.roomId,
-        roomCode: r.roomCode,
-        hostName: r.hostName,
-        status: r.status,
-        playerCount: r.players.length,
-        maxPlayers: r.rules.maxPlayers,
-        teamMode: r.rules.teamMode,
-        difficulty: r.rules.difficulty,
-        matchDurationSeconds: r.rules.matchDurationSeconds,
-        inviteLink: r.inviteLink,
-      }));
-    return NextResponse.json({ success: true, rooms: list });
-  }
+    if (action === "rooms") {
+      const { rooms } = getStore();
+      const roomMap = new Map<string, any>();
 
-  if (action === "lookup") {
-    const room = await resolveRoom(roomId, roomCode);
-    if (!room) {
-      return NextResponse.json({ success: false, active: false, error: "Room not found or expired." }, { status: 404 });
+      try {
+        await dbConnect();
+        const dbDocs = await Arena3DRoom.find({
+          isPrivate: false,
+          status: { $in: ["waiting", "countdown", "active"] },
+          expiresAt: { $gt: new Date() },
+        })
+          .sort({ createdAt: -1 })
+          .limit(20)
+          .lean();
+        for (const doc of dbDocs as any[]) {
+          const r = hydrateRoomDoc(doc);
+          if (r.players.length === 0) continue;
+          roomMap.set(r.roomId, {
+            roomId: r.roomId,
+            roomCode: r.roomCode,
+            hostName: r.hostName,
+            status: r.status,
+            playerCount: r.players.length,
+            maxPlayers: r.rules.maxPlayers,
+            teamMode: r.rules.teamMode,
+            difficulty: r.rules.difficulty,
+            matchDurationSeconds: r.rules.matchDurationSeconds,
+            inviteLink: r.inviteLink,
+          });
+        }
+      } catch {}
+
+      for (const r of rooms.values()) {
+        if (!r.isPrivate && (r.status === "waiting" || r.status === "countdown" || r.status === "active") && r.players.length > 0 && !roomMap.has(r.roomId)) {
+          roomMap.set(r.roomId, {
+            roomId: r.roomId,
+            roomCode: r.roomCode,
+            hostName: r.hostName,
+            status: r.status,
+            playerCount: r.players.length,
+            maxPlayers: r.rules.maxPlayers,
+            teamMode: r.rules.teamMode,
+            difficulty: r.rules.difficulty,
+            matchDurationSeconds: r.rules.matchDurationSeconds,
+            inviteLink: r.inviteLink,
+          });
+        }
+      }
+
+      return NextResponse.json(
+        { success: true, rooms: Array.from(roomMap.values()) },
+        { headers: { "Cache-Control": "private, no-store" } }
+      );
     }
-    return NextResponse.json({ success: true, active: true, room: serializeRoom(room) });
-  }
 
-  if (action === "stream") {
-    const room = await resolveRoom(roomId, roomCode);
-    if (!room) {
-      return NextResponse.json({ error: "Room not found" }, { status: 404 });
+    if (action === "lookup") {
+      const room = await resolveRoom(roomId, roomCode, true);
+      if (!room) {
+        return NextResponse.json({ success: false, active: false, error: "Room not found or expired." }, { status: 404 });
+      }
+      return NextResponse.json({ success: true, active: true, room: serializeRoom(room) });
     }
 
-    const { listeners } = getStore();
-    if (!listeners.has(room.roomId)) {
-      listeners.set(room.roomId, new Set());
+    if (action === "poll") {
+      const room = await resolveRoom(roomId, roomCode, true);
+      if (!room) {
+        return NextResponse.json({ success: false, error: "Room not found or expired." }, { status: 404 });
+      }
+      const sinceTs = Number(searchParams.get("sinceTs") || 0);
+      const changed = advanceRoomSimulation(room, Date.now());
+      if (changed) {
+        await saveRoomToDb(room);
+      }
+      const recentEvents = (room.events || []).filter((ev) => ev.ts > sinceTs);
+      return NextResponse.json(
+        {
+          success: true,
+          room: serializeRoom(room),
+          events: recentEvents,
+        },
+        { headers: { "Cache-Control": "private, no-store" } }
+      );
     }
 
-    const encoder = new TextEncoder();
-    let closed = false;
-    let listenerFn: StreamListener | null = null;
-    let heartbeatTimer: NodeJS.Timeout | null = null;
+    if (action === "stream") {
+      const room = await resolveRoom(roomId, roomCode, true);
+      if (!room) {
+        return NextResponse.json({ error: "Room not found" }, { status: 404 });
+      }
 
-    const stream = new ReadableStream({
-      start(controller) {
-        const push = (eventName: string, data: any) => {
-          if (closed) return;
-          try {
-            controller.enqueue(encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`));
-          } catch {
-            cleanup();
-          }
-        };
+      const { listeners } = getStore();
+      if (!listeners.has(room.roomId)) {
+        listeners.set(room.roomId, new Set());
+      }
 
-        const cleanup = () => {
-          if (closed) return;
+      const encoder = new TextEncoder();
+      let closed = false;
+      let listenerFn: StreamListener | null = null;
+      let heartbeatTimer: NodeJS.Timeout | null = null;
+      let dbSyncTimer: NodeJS.Timeout | null = null;
+      const deliveredEventIds = new Set<string>((room.events || []).map((e) => e.id));
+
+      const stream = new ReadableStream({
+        start(controller) {
+          const push = (eventName: string, data: any) => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`));
+            } catch {
+              cleanup();
+            }
+          };
+
+          const cleanup = () => {
+            if (closed) return;
+            closed = true;
+            if (heartbeatTimer) clearInterval(heartbeatTimer);
+            if (dbSyncTimer) clearInterval(dbSyncTimer);
+            if (listenerFn) {
+              listeners.get(room.roomId)?.delete(listenerFn);
+            }
+            try {
+              controller.close();
+            } catch {}
+          };
+
+          listenerFn = push;
+          listeners.get(room.roomId)!.add(push);
+          push("room_state", serializeRoom(room));
+
+          // Cross-container DB sync so SSE also delivers updates from other serverless instances
+          let syncing = false;
+          dbSyncTimer = setInterval(async () => {
+            if (closed || syncing) return;
+            syncing = true;
+            try {
+              const latest = await resolveRoom(room.roomId, null, true);
+              if (!latest || closed) return;
+              const simChanged = advanceRoomSimulation(latest, Date.now());
+              if (simChanged) {
+                await saveRoomToDb(latest);
+              }
+              for (const ev of latest.events || []) {
+                if (!deliveredEventIds.has(ev.id)) {
+                  deliveredEventIds.add(ev.id);
+                  push(ev.type, ev.data);
+                }
+              }
+              push("room_state", serializeRoom(latest));
+            } catch {} finally {
+              syncing = false;
+            }
+          }, 450);
+
+          heartbeatTimer = setInterval(() => {
+            push("heartbeat", { ts: Date.now() });
+          }, 12000);
+
+          req.signal?.addEventListener("abort", cleanup, { once: true });
+        },
+        cancel() {
           closed = true;
           if (heartbeatTimer) clearInterval(heartbeatTimer);
+          if (dbSyncTimer) clearInterval(dbSyncTimer);
           if (listenerFn) {
             listeners.get(room.roomId)?.delete(listenerFn);
           }
-          try {
-            controller.close();
-          } catch {}
-        };
+        },
+      });
 
-        listenerFn = push;
-        listeners.get(room.roomId)!.add(push);
-        push("room_state", serializeRoom(room));
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+          "X-Protocol": "FastAPI-Multicast-FullDuplex",
+        },
+      });
+    }
 
-        heartbeatTimer = setInterval(() => {
-          push("heartbeat", { ts: Date.now() });
-        }, 12000);
-
-        req.signal?.addEventListener("abort", cleanup, { once: true });
-      },
-      cancel() {
-        closed = true;
-        if (heartbeatTimer) clearInterval(heartbeatTimer);
-        if (listenerFn) {
-          listeners.get(room.roomId)?.delete(listenerFn);
-        }
-      },
-    });
-
-    return new Response(stream, {
-      headers: {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-        "X-Protocol": "FastAPI-Multicast-FullDuplex",
-      },
-    });
-  }
-
-  return NextResponse.json({ error: "Unknown action" }, { status: 400 });
+    return NextResponse.json({ error: "Unknown action" }, { status: 400 });
   } catch (err: any) {
     return NextResponse.json({ success: false, error: err?.message || "GET live error" }, { status: 500 });
   }
@@ -812,6 +994,7 @@ export async function POST(req: NextRequest) {
         winnerTeam: null,
         isDraw: false,
         winReason: null,
+        events: [],
         inviteLink: `${origin}${invitePath}`,
         startedAt: null,
         endedAt: null,
@@ -823,22 +1006,8 @@ export async function POST(req: NextRequest) {
 
       rooms.set(roomId, room);
 
-      // Persist active room metadata to MongoDB + mirror to Python FastAPI if running
-      dbConnect()
-        .then(() =>
-          Arena3DRoom.create({
-            roomId,
-            roomCode,
-            isPrivate: room.isPrivate,
-            hostUserId: room.hostUserId,
-            hostName: room.hostName,
-            status: "waiting",
-            rules,
-            inviteLink: invitePath,
-            playerCount: 1,
-          })
-        )
-        .catch(() => {});
+      // Await MongoDB persistence so invite links/codes work immediately across serverless instances
+      await saveRoomToDb(room);
 
       fetch(`${BATTLE_SERVICE_URL}/api/v1/arena-3d/rooms`, {
         method: "POST",
@@ -859,16 +1028,36 @@ export async function POST(req: NextRequest) {
       const { mode = "public", roomId, roomCode, userId, name = "Fighter", avatar = "", characterId = "cyber-striker", team, spectate = false } = body;
       if (!userId) return NextResponse.json({ error: "userId is required" }, { status: 400 });
 
-      let room = await resolveRoom(roomId, roomCode);
+      let room = await resolveRoom(roomId, roomCode, true);
 
-      // Public matchmaking fallback: find open public waiting room or create one automatically
+      // Public matchmaking fallback: find open public waiting room in MongoDB or memory, else create one
       if (!room && mode === "public" && !roomCode) {
-        room =
-          Array.from(rooms.values()).find(
-            (r) => !r.isPrivate && r.status === "waiting" && r.players.length < r.rules.maxPlayers
-          ) || null;
+        try {
+          await dbConnect();
+          const openDocs = await Arena3DRoom.find({
+            isPrivate: false,
+            status: "waiting",
+            expiresAt: { $gt: new Date() },
+          })
+            .sort({ createdAt: -1 })
+            .limit(10)
+            .lean();
+          for (const doc of openDocs as any[]) {
+            const hydrated = hydrateRoomDoc(doc);
+            if (hydrated.players.length < hydrated.rules.maxPlayers) {
+              room = hydrated;
+              break;
+            }
+          }
+        } catch {}
+
         if (!room) {
-          // Recursively create a public room
+          room =
+            Array.from(rooms.values()).find(
+              (r) => !r.isPrivate && r.status === "waiting" && r.players.length < r.rules.maxPlayers
+            ) || null;
+        }
+        if (!room) {
           const createReq = new NextRequest(req.url, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -884,6 +1073,7 @@ export async function POST(req: NextRequest) {
 
       if (spectate || mode === "spectate") {
         room.spectators.add(String(userId));
+        await saveRoomToDb(room);
         return NextResponse.json({ success: true, playerId: null, isSpectator: true, room: serializeRoom(room) });
       }
 
@@ -891,6 +1081,7 @@ export async function POST(req: NextRequest) {
       if (existing) {
         existing.disconnected = false;
         existing.characterId = characterId || existing.characterId;
+        await saveRoomToDb(room);
         broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
         return NextResponse.json({ success: true, playerId: existing.playerId, room: serializeRoom(room) });
       }
@@ -957,21 +1148,26 @@ export async function POST(req: NextRequest) {
         room.hostUserId = String(userId);
       }
 
+      await saveRoomToDb(room);
       broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
       return NextResponse.json({ success: true, playerId, room: serializeRoom(room) });
     }
 
     // Actions requiring an existing room
-    const room = await resolveRoom(body.roomId, body.roomCode);
+    const isHighFreqMove = action === "move";
+    const room = await resolveRoom(body.roomId, body.roomCode, !isHighFreqMove);
     if (!room) {
       return NextResponse.json({ success: false, error: "Active room not found" }, { status: 404 });
     }
 
     const player = room.players.find((p) => p.playerId === body.playerId);
+    const callerIsHost = Boolean(
+      player && (player.playerId === room.hostPlayerId || (player.userId && player.userId === room.hostUserId))
+    );
 
     if (action === "update_rules") {
       if (room.status !== "waiting") return NextResponse.json({ error: "Cannot change rules after start" }, { status: 400 });
-      if (player?.playerId !== room.hostPlayerId) return NextResponse.json({ error: "Only host can update rules" }, { status: 403 });
+      if (!callerIsHost) return NextResponse.json({ error: "Only host can update rules" }, { status: 403 });
       room.rules = sanitizeRules({ ...room.rules, ...body.rules });
       room.countdownSeconds = room.rules.countdownSeconds;
       room.matchTimerSeconds = room.rules.matchDurationSeconds;
@@ -984,6 +1180,7 @@ export async function POST(req: NextRequest) {
           p.team = "solo";
         }
       });
+      await saveRoomToDb(room);
       broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
       return NextResponse.json({ success: true, room: serializeRoom(room) });
     }
@@ -991,6 +1188,7 @@ export async function POST(req: NextRequest) {
     if (action === "switch_team" && player && room.status === "waiting") {
       if (room.rules.teamMode === "team") {
         player.team = body.team === "beta" ? "beta" : "alpha";
+        await saveRoomToDb(room);
         broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
       }
       return NextResponse.json({ success: true, room: serializeRoom(room) });
@@ -998,6 +1196,7 @@ export async function POST(req: NextRequest) {
 
     if (action === "select_character" && player && room.status === "waiting") {
       player.characterId = body.characterId || player.characterId;
+      await saveRoomToDb(room);
       broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
       return NextResponse.json({ success: true, room: serializeRoom(room) });
     }
@@ -1048,6 +1247,7 @@ export async function POST(req: NextRequest) {
         lastAttackSeq: 0,
         botMeta: { lastDodgeAt: 0, strafeDir: idx % 2 === 0 ? 1 : -1, nextDecisionAt: 0 },
       });
+      await saveRoomToDb(room);
       broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
       return NextResponse.json({ success: true, room: serializeRoom(room) });
     }
@@ -1059,17 +1259,77 @@ export async function POST(req: NextRequest) {
       if (room.players.length >= 2 && room.players.every((p) => p.ready)) {
         startCountdown(room);
       }
+      await saveRoomToDb(room);
       return NextResponse.json({ success: true, room: serializeRoom(room) });
     }
 
     if (action === "force_start" && room.status === "waiting") {
-      if (player?.playerId !== room.hostPlayerId) return NextResponse.json({ error: "Only host can start" }, { status: 403 });
+      if (!callerIsHost) return NextResponse.json({ error: "Only host can start" }, { status: 403 });
       if (room.players.length < 2) return NextResponse.json({ error: "Need at least 2 players (or add an AI Fighter)" }, { status: 400 });
       room.players.forEach((p) => {
         p.ready = true;
         p.status = "ready";
       });
       startCountdown(room);
+      await saveRoomToDb(room);
+      return NextResponse.json({ success: true, room: serializeRoom(room) });
+    }
+
+    if (action === "start_with_bot" && room.status === "waiting") {
+      if (!callerIsHost) return NextResponse.json({ error: "Only host can start" }, { status: 403 });
+      if (room.players.length < 2) {
+        if (!room.rules.allowBots) {
+          return NextResponse.json({ error: "Need at least 2 human players (AI Fighters disabled)" }, { status: 400 });
+        }
+        const idx = room.players.length;
+        const botChar = CHARACTERS_3D[idx % CHARACTERS_3D.length];
+        const spawn = ARENA_3D_RULES.SPAWN_POINTS[idx % ARENA_3D_RULES.SPAWN_POINTS.length];
+        const alphaN = room.players.filter((p) => p.team === "alpha").length;
+        const betaN = room.players.filter((p) => p.team === "beta").length;
+        const botId = `bot_${Date.now()}_${idx}`;
+        room.players.push({
+          playerId: botId,
+          userId: botId,
+          name: `${botChar.name} (AI)`,
+          avatar: "",
+          characterId: botChar.id,
+          team: room.rules.teamMode === "team" ? (alphaN <= betaN ? "alpha" : "beta") : "solo",
+          isBot: true,
+          status: "ready",
+          ready: true,
+          disconnected: false,
+          x: spawn.x,
+          y: 0,
+          z: spawn.z,
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          rotY: spawn.rotY,
+          hp: room.rules.startingHp,
+          maxHp: room.rules.startingHp,
+          energy: 100,
+          maxEnergy: 100,
+          isBlocking: false,
+          isSprinting: false,
+          action: "idle",
+          actionUntil: 0,
+          kills: 0,
+          damageDealt: 0,
+          eliminated: false,
+          eliminatedAt: null,
+          lastMoveAt: Date.now(),
+          lastAttackAt: { punch: 0, kick: 0, special: 0 },
+          lastDodgeAt: 0,
+          lastAttackSeq: 0,
+          botMeta: { lastDodgeAt: 0, strafeDir: idx % 2 === 0 ? 1 : -1, nextDecisionAt: 0 },
+        });
+      }
+      room.players.forEach((p) => {
+        p.ready = true;
+        p.status = "ready";
+      });
+      startCountdown(room);
+      await saveRoomToDb(room);
       return NextResponse.json({ success: true, room: serializeRoom(room) });
     }
 
@@ -1099,6 +1359,25 @@ export async function POST(req: NextRequest) {
         if (now > player.actionUntil) {
           player.action = body.action || "idle";
         }
+        // Positional update in MongoDB so concurrent players never overwrite each other
+        try {
+          await dbConnect();
+          await Arena3DRoom.updateOne(
+            { roomId: room.roomId, "players.playerId": player.playerId },
+            {
+              $set: {
+                "players.$.x": player.x,
+                "players.$.y": player.y,
+                "players.$.z": player.z,
+                "players.$.rotY": player.rotY,
+                "players.$.isBlocking": player.isBlocking,
+                "players.$.isSprinting": player.isSprinting,
+                "players.$.action": player.action,
+                "players.$.lastMoveAt": now,
+              },
+            }
+          );
+        } catch {}
       }
       return NextResponse.json({ success: true });
     }
@@ -1109,12 +1388,16 @@ export async function POST(req: NextRequest) {
         player.lastDodgeAt = now;
         player.action = "dodge";
         player.actionUntil = now + ARENA_3D_RULES.DODGE_DURATION_MS;
+        await saveRoomToDb(room);
       }
       return NextResponse.json({ success: true });
     }
 
     if (action === "attack" && player && room.status === "active") {
       const ok = executeAttack(room, player, body.type as AttackType, Number(body.seq));
+      if (ok) {
+        await saveRoomToDb(room);
+      }
       return NextResponse.json({ success: ok });
     }
 
@@ -1177,6 +1460,7 @@ export async function POST(req: NextRequest) {
           room.hostPlayerId = nextHuman.playerId;
           room.hostUserId = nextHuman.userId;
         }
+        await saveRoomToDb(room);
         broadcastRoomEvent(room.roomId, "room_state", serializeRoom(room));
       }
       return NextResponse.json({ success: true });
