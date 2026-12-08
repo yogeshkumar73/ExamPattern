@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useEffect, useCallback, useRef } from "react"
+import dynamic from "next/dynamic"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
@@ -8,25 +9,70 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   Swords, Trophy, Users, MessageSquare, Mic, Crown, Zap, Target,
   Star, Shield, Globe, Code2, Brain, Calculator, BookOpen, TrendingUp,
-  Shuffle, ChevronRight, Lock, Play, Loader2, Flame, Award, Activity,
+  Shuffle, ChevronRight, ChevronDown, ChevronUp, Lock, Play, Loader2, Flame, Award, Activity,
   FileText, Gauge, Server, BarChart3, Database, Sparkles, Check, Clock, ShieldCheck,
-  Copy, Key, Share2, Palette, GraduationCap, Gamepad2
+  Copy, Key, Share2, Palette, GraduationCap, Gamepad2, RotateCw, Bot
 } from "lucide-react"
 import { useNav } from "@/hooks/use-nav"
-import { BattleRoom } from "./battle-room"
-import { ArenaLeaderboard } from "./arena-leaderboard"
-import { ArenaChat } from "./arena-chat"
-import { ArenaProfile } from "./arena-profile"
-import { VoiceRoom } from "./voice-room"
-import { AchievementsPanel } from "./achievements-panel"
-import { TournamentBracket } from "./tournament-bracket"
-import { StudentTournaments } from "./student-tournaments"
-import { FriendsPanel } from "./friends-panel"
-import { CustomExamArena } from "./custom-exam-arena"
-import { Arena3DSection } from "./arena-3d/Arena3DSection"
-import { VisitProfileModal } from "./visit-profile-modal"
 import { getStoredSession } from "@/lib/session-storage"
 import type { LiveMatchSummary, MatchmakingResponse, MatchOpponentInfo } from "@/lib/types/matchmaking"
+
+function ArenaTabLoader() {
+  return (
+    <div className="arena-card p-12 flex flex-col items-center justify-center gap-3 text-white/60">
+      <div className="w-8 h-8 rounded-full border-2 border-indigo-400 border-t-transparent animate-spin" />
+      <span className="text-xs font-bold tracking-wider uppercase">Loading Arena Module...</span>
+    </div>
+  )
+}
+
+const BattleRoom = dynamic(
+  () => import("./battle-room").then((m) => m.BattleRoom),
+  { loading: () => <ArenaTabLoader /> }
+)
+const ArenaLeaderboard = dynamic(
+  () => import("./arena-leaderboard").then((m) => m.ArenaLeaderboard),
+  { loading: () => <ArenaTabLoader /> }
+)
+const ArenaChat = dynamic(
+  () => import("./arena-chat").then((m) => m.ArenaChat),
+  { loading: () => <ArenaTabLoader /> }
+)
+const ArenaProfile = dynamic(
+  () => import("./arena-profile").then((m) => m.ArenaProfile),
+  { loading: () => <ArenaTabLoader /> }
+)
+const VoiceRoom = dynamic(
+  () => import("./voice-room").then((m) => m.VoiceRoom),
+  { ssr: false, loading: () => <ArenaTabLoader /> }
+)
+const AchievementsPanel = dynamic(
+  () => import("./achievements-panel").then((m) => m.AchievementsPanel),
+  { loading: () => <ArenaTabLoader /> }
+)
+const TournamentBracket = dynamic(
+  () => import("./tournament-bracket").then((m) => m.TournamentBracket),
+  { loading: () => <ArenaTabLoader /> }
+)
+const StudentTournaments = dynamic(
+  () => import("./student-tournaments").then((m) => m.StudentTournaments),
+  { loading: () => <ArenaTabLoader /> }
+)
+const FriendsPanel = dynamic(
+  () => import("./friends-panel").then((m) => m.FriendsPanel),
+  { loading: () => <ArenaTabLoader /> }
+)
+const CustomExamArena = dynamic(
+  () => import("./custom-exam-arena").then((m) => m.CustomExamArena),
+  { loading: () => <ArenaTabLoader /> }
+)
+const Arena3DSection = dynamic(
+  () => import("./arena-3d/Arena3DSection").then((m) => m.Arena3DSection),
+  { ssr: false, loading: () => <ArenaTabLoader /> }
+)
+const VisitProfileModal = dynamic(
+  () => import("./visit-profile-modal").then((m) => m.VisitProfileModal)
+)
 
 interface ArenaUser {
   id: string
@@ -63,33 +109,52 @@ interface BattleArenaProps {
 }
 
 const GAME_MODES = [
-  { id: 'coding',      label: 'Coding Battle',    icon: Code2,        color: '#3b82f6', desc: 'Solve coding challenges', gradient: 'from-blue-600 to-cyan-500' },
-  { id: 'puzzle',      label: 'Puzzle Battle',    icon: Brain,        color: '#8b5cf6', desc: 'Logic & algorithm puzzles', gradient: 'from-violet-600 to-purple-500' },
-  { id: 'math',        label: 'Math Battle',      icon: Calculator,   color: '#10b981', desc: 'Arithmetic, algebra, geometry', gradient: 'from-emerald-600 to-teal-500' },
-  { id: 'gk',          label: 'GK Battle',        icon: BookOpen,     color: '#f59e0b', desc: 'General knowledge quiz', gradient: 'from-amber-600 to-orange-500' },
-  { id: 'prediction',  label: 'Prediction Game',  icon: TrendingUp,   color: '#ec4899', desc: 'Predict sequences & patterns', gradient: 'from-pink-600 to-rose-500' },
-  { id: 'color',       label: 'Color Battle',     icon: Palette,      color: '#f43f5e', desc: 'RGB, Chroma & Harmony Match', gradient: 'from-rose-500 via-purple-500 to-indigo-500' },
-  { id: 'study_clash', label: 'Study Clash Room', icon: GraduationCap,color: '#a855f7', desc: 'Custom syllabus & doc team clash', gradient: 'from-purple-600 to-pink-500' },
-  { id: 'arena_3d',    label: '3D Combat Arena',  icon: Gamepad2,     color: '#22d3ee', desc: 'Real-time 3D multiplayer fighter', gradient: 'from-cyan-500 to-indigo-600' },
-  { id: 'custom',      label: 'Topic & Doc AI',   icon: FileText,     color: '#06b6d4', desc: 'NumPy & Pandas pattern generation', gradient: 'from-cyan-600 to-blue-500' },
-  { id: 'mixed',       label: 'Mixed Mode',       icon: Shuffle,      color: '#f97316', desc: 'Random mix of all modes', gradient: 'from-orange-600 to-red-500' },
+  { id: 'coding',      label: 'Coding Battle',    tag: 'Code',     icon: Code2,        color: '#3b82f6', desc: 'Solve coding challenges', detail: 'Write logic, fix bugs & race timed algorithm challenges for high XP.', gradient: 'from-blue-600 to-cyan-500' },
+  { id: 'puzzle',      label: 'Puzzle Battle',    tag: 'Logic',    icon: Brain,        color: '#8b5cf6', desc: 'Logic & algorithm puzzles', detail: 'Deduction grids, pattern ciphers & fast brain teasers.', gradient: 'from-violet-600 to-purple-500' },
+  { id: 'math',        label: 'Math Battle',      tag: 'Math',     icon: Calculator,   color: '#10b981', desc: 'Arithmetic, algebra, geometry', detail: 'Rapid-fire equations, ratios, mental speed & precision scoring.', gradient: 'from-emerald-600 to-teal-500' },
+  { id: 'gk',          label: 'GK Battle',        tag: 'Quiz',     icon: BookOpen,     color: '#f59e0b', desc: 'General knowledge quiz', detail: 'Science, history, tech & world trivia speed rounds.', gradient: 'from-amber-600 to-orange-500' },
+  { id: 'prediction',  label: 'Prediction Game',  tag: 'Predict',  icon: TrendingUp,   color: '#ec4899', desc: 'Predict sequences & patterns', detail: 'Spot numeric progressions, trends & next-step outcomes.', gradient: 'from-pink-600 to-rose-500' },
+  { id: 'color',       label: 'Color Battle',     tag: 'Chroma',   icon: Palette,      color: '#f43f5e', desc: 'RGB, Chroma & Harmony Match', detail: 'Hit matching color balls & master RGB, HSL & Hex optics.', gradient: 'from-rose-500 via-purple-500 to-indigo-500' },
+  { id: 'study_clash', label: 'Study Clash Room', tag: 'Team Doc', icon: GraduationCap,color: '#a855f7', desc: 'Custom syllabus & doc team clash', detail: 'Create custom rooms from study notes for squad competition.', gradient: 'from-purple-600 to-pink-500' },
+  { id: 'arena_3d',    label: '3D Combat Arena',  tag: '3D Live',  icon: Gamepad2,     color: '#22d3ee', desc: 'Real-time 3D multiplayer fighter', detail: 'Fight 2–4 players or AI bots in a live 3D Fighting Robo arena.', gradient: 'from-cyan-500 to-indigo-600' },
+  { id: 'custom',      label: 'Topic & Doc AI',   tag: 'AI Docs',  icon: FileText,     color: '#06b6d4', desc: 'NumPy & Pandas pattern generation', detail: 'Paste any topic or CSV/text to generate custom battle questions.', gradient: 'from-cyan-600 to-blue-500' },
+  { id: 'mixed',       label: 'Mixed Mode',       tag: 'All-In-1', icon: Shuffle,      color: '#f97316', desc: 'Random mix of all modes', detail: 'Tests versatility across Coding, Math, Logic, GK & Prediction.', gradient: 'from-orange-600 to-red-500' },
 ]
 
+function buildFallbackArenaAvatar(name?: string): string {
+  return `https://ui-avatars.com/api/?name=${encodeURIComponent(name || 'Player')}&background=6366f1&color=fff&size=128`
+}
+
+function resolveArenaAvatar(rawAvatar: unknown, name?: string): string {
+  if (typeof rawAvatar === 'string') {
+    const trimmed = rawAvatar.trim()
+    if (
+      trimmed.startsWith('http://') ||
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('data:image/') ||
+      trimmed.startsWith('/')
+    ) {
+      return trimmed
+    }
+  }
+  return buildFallbackArenaAvatar(name)
+}
+
 const DIFFICULTIES = [
-  { id: 'beginner',     label: 'Beginner',     color: '#22c55e', icon: '🟢' },
-  { id: 'intermediate', label: 'Intermediate', color: '#3b82f6', icon: '🔵' },
-  { id: 'advanced',     label: 'Advanced',     color: '#8b5cf6', icon: '🟣' },
-  { id: 'expert',       label: 'Expert',       color: '#f59e0b', icon: '🟡' },
-  { id: 'master',       label: 'Master',       color: '#f97316', icon: '🟠' },
-  { id: 'grandmaster',  label: 'Grandmaster',  color: '#ef4444', icon: '🔴' },
+  { id: 'beginner',     label: 'Beginner',     color: '#22c55e', icon: '🟢', tier: 'Warmup',   xpBoost: '1.0x XP' },
+  { id: 'intermediate', label: 'Intermediate', color: '#3b82f6', icon: '🔵', tier: 'Standard', xpBoost: '1.2x XP' },
+  { id: 'advanced',     label: 'Advanced',     color: '#8b5cf6', icon: '🟣', tier: 'Tactical', xpBoost: '1.5x XP' },
+  { id: 'expert',       label: 'Expert',       color: '#f59e0b', icon: '🟡', tier: 'Pro',      xpBoost: '2.0x XP' },
+  { id: 'master',       label: 'Master',       color: '#f97316', icon: '🟠', tier: 'Elite',    xpBoost: '2.5x XP' },
+  { id: 'grandmaster',  label: 'Grandmaster',  color: '#ef4444', icon: '🔴', tier: 'Apex',     xpBoost: '3.0x XP' },
 ]
 
 const BATTLE_TYPES = [
-  { id: 'pve',        label: 'vs AI',           icon: '🤖', desc: 'Challenge the AI Boss' },
-  { id: '1v1',        label: '1v1 Ranked',      icon: '⚔️', desc: 'Find a worthy opponent' },
-  { id: 'team',       label: 'Team Battle',     icon: '👥', desc: '2v2 or 3v3 teamfight' },
-  { id: 'private',    label: 'Private Room',    icon: '🔒', desc: 'Invite friends only' },
-  { id: 'tournament', label: 'Tournament',      icon: '🏆', desc: 'Bracket competition' },
+  { id: 'pve',        label: 'vs AI',        tag: 'Solo AI', color: '#8b5cf6', icon: '🤖', lucideIcon: Bot,    desc: 'Challenge the AI Boss' },
+  { id: '1v1',        label: '1v1 Ranked',   tag: 'Duel',    color: '#ef4444', icon: '⚔️', lucideIcon: Swords, desc: 'Find a worthy opponent' },
+  { id: 'team',       label: 'Team Battle',  tag: 'Squad',   color: '#3b82f6', icon: '👥', lucideIcon: Users,  desc: '2v2 or 3v3 teamfight' },
+  { id: 'private',    label: 'Private Room', tag: 'Invite',  color: '#f59e0b', icon: '🔒', lucideIcon: Lock,   desc: 'Invite friends only' },
+  { id: 'tournament', label: 'Tournament',   tag: 'Bracket', color: '#10b981', icon: '🏆', lucideIcon: Trophy, desc: 'Bracket competition' },
 ]
 
 const RANK_ICONS: Record<string, string> = {
@@ -213,6 +278,8 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
   // Battle setup state
   const [selectedMode, setSelectedMode] = useState('coding')
   const [selectedDifficulty, setSelectedDifficulty] = useState('beginner')
+  const [flippedModeId, setFlippedModeId] = useState<string | null>(null)
+  const [showColorGuide, setShowColorGuide] = useState(false)
   const [selectedBattleType, setSelectedBattleType] = useState('pve')
   const [customTopic, setCustomTopic] = useState('Linear Regression & Matrix Algebra')
   const [customDocument, setCustomDocument] = useState('10.5, 14.2, 18.9, 24.1, 29.8, 36.2, 42.5')
@@ -284,7 +351,7 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
             id: String(u._id || u.id),
             name: u.name,
             email: u.email,
-            avatar: u.photoUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(u.name)}&background=6366f1&color=fff&size=128`,
+            avatar: resolveArenaAvatar(u.photoUrl, u.name),
             xp: u.xp || 0,
             level: u.level || 1,
             coins: u.coins || 0,
@@ -339,7 +406,7 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
           id: fallbackId,
           name: fallbackName,
           email: effectiveEmail,
-          avatar: sessionUser?.photoUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(fallbackName)}&background=6366f1&color=fff`,
+          avatar: resolveArenaAvatar(sessionUser?.photoUrl, fallbackName),
           xp: 0, level: 1, coins: 0, arenaPoints: 0, arenaRank: 'Unranked',
           wins: 0, losses: 0, winRate: 0, currentStreak: 0,
           badges: [], achievements: [], gameStats: {}, battleHistory: [], accuracy: 0,
@@ -818,6 +885,18 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
     }
   }
 
+  const openTournamentSection = useCallback(() => {
+    setSelectedBattleType('tournament')
+    setActiveTab('tournament')
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href)
+      url.searchParams.set('step', 'arena')
+      url.searchParams.set('tab', 'tournament')
+      window.history.replaceState({}, '', url.toString())
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    }
+  }, [])
+
   const handleStartBattle = async () => {
     // Check if arena is approved - fetch fresh status
     if (arenaUser && !isAdmin) {
@@ -845,7 +924,7 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
     }
 
     if (selectedBattleType === 'tournament') {
-      setActiveTab('tournament')
+      openTournamentSection()
       return
     }
 
@@ -1044,16 +1123,31 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
               <div className="xl:col-span-2 space-y-6">
                 {/* Game Mode Selector */}
                 <div className="arena-card p-4 sm:p-5">
-                  <h2 className="text-white font-black text-base sm:text-lg mb-4 flex items-center gap-2">
-                    <Target className="w-5 h-5 text-indigo-400" /> SELECT GAME MODE
-                  </h2>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-                    {GAME_MODES.map(mode => {
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                    <div>
+                      <h2 className="text-white font-black text-base sm:text-lg flex items-center gap-2">
+                        <Target className="w-5 h-5 text-indigo-400" /> SELECT GAME MODE
+                      </h2>
+                      <p className="text-[11px] text-white/45 mt-0.5">
+                        Pick an arena game to configure your match, or flip any card to view rules.
+                      </p>
+                    </div>
+                    <span className="text-[11px] font-bold text-indigo-300 bg-indigo-500/15 border border-indigo-500/30 px-2.5 py-1 rounded-full">
+                      {GAME_MODES.length} Arena Games
+                    </span>
+                  </div>
+
+                  {/* Symmetric 3x3 grid for primary modes */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {GAME_MODES.slice(0, 9).map(mode => {
                       const Icon = mode.icon
                       const isSelected = selectedMode === mode.id
+                      const isFlipped = flippedModeId === mode.id
                       return (
-                        <button
+                        <div
                           key={mode.id}
+                          role="button"
+                          tabIndex={0}
                           onClick={() => {
                             if (mode.id === 'study_clash') {
                               setActiveTab('study-clash')
@@ -1063,32 +1157,169 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                               setSelectedMode(mode.id)
                             }
                           }}
-                          className={`relative p-4 rounded-xl border transition-all text-left group overflow-hidden ${
-                            isSelected
-                              ? 'border-white/30 bg-white/10 scale-[1.02]'
-                              : 'border-white/10 hover:border-white/20 hover:bg-white/5'
-                          }`}
-                          style={isSelected ? { boxShadow: `0 0 20px ${mode.color}40` } : {}}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              if (mode.id === 'study_clash') setActiveTab('study-clash')
+                              else if (mode.id === 'arena_3d') setActiveTab('arena-3d')
+                              else setSelectedMode(mode.id)
+                            }
+                          }}
+                          className="cursor-pointer [perspective:1000px] min-h-[124px]"
                         >
-                          {isSelected && (
-                            <div className="absolute inset-0 opacity-10"
-                              style={{ background: `linear-gradient(135deg, ${mode.color}, transparent)` }} />
-                          )}
-                          <div className="relative z-10">
-                            <div className="w-10 h-10 rounded-lg flex items-center justify-center mb-3"
-                              style={{ background: `${mode.color}20`, border: `1px solid ${mode.color}40` }}>
-                              <Icon className="w-5 h-5" style={{ color: mode.color }} />
+                          <div
+                            className="relative h-full w-full transition-transform duration-500 [transform-style:preserve-3d]"
+                            style={{ transform: isFlipped ? 'rotateY(180deg)' : 'rotateY(0deg)' }}
+                          >
+                            {/* Front Face */}
+                            <div
+                              className={`relative h-full min-h-[124px] p-3.5 rounded-xl border transition-all text-left overflow-hidden flex flex-col justify-between [backface-visibility:hidden] ${
+                                isSelected
+                                  ? 'border-white/35 bg-white/[0.09]'
+                                  : 'border-white/10 bg-white/[0.02] hover:border-white/25 hover:bg-white/[0.06]'
+                              }`}
+                              style={isSelected ? { boxShadow: `0 0 22px ${mode.color}35`, borderColor: `${mode.color}80` } : {}}
+                            >
+                              <div
+                                className="absolute inset-x-0 top-0 h-[2px] opacity-80"
+                                style={{ background: `linear-gradient(90deg, ${mode.color}, transparent)` }}
+                              />
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <div
+                                    className="w-9 h-9 rounded-lg flex items-center justify-center flex-shrink-0"
+                                    style={{ background: `${mode.color}22`, border: `1px solid ${mode.color}45` }}
+                                  >
+                                    <Icon className="w-4 h-4" style={{ color: mode.color }} />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="font-black text-white text-sm leading-tight truncate">{mode.label}</div>
+                                    <span
+                                      className="inline-block text-[10px] font-bold uppercase tracking-wider mt-0.5"
+                                      style={{ color: mode.color }}
+                                    >
+                                      {mode.tag}
+                                    </span>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setFlippedModeId(isFlipped ? null : mode.id)
+                                  }}
+                                  title="Flip for game rules"
+                                  className="px-1.5 py-0.5 rounded-md bg-white/5 hover:bg-white/15 border border-white/10 text-white/55 hover:text-white text-[10px] font-semibold flex items-center gap-1 flex-shrink-0"
+                                >
+                                  <RotateCw className="w-2.5 h-2.5" /> Rules
+                                </button>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 mt-2.5">
+                                <p className="text-white/50 text-xs truncate">{mode.desc}</p>
+                                {isSelected && (
+                                  <span
+                                    className="w-2 h-2 rounded-full animate-pulse flex-shrink-0"
+                                    style={{ background: mode.color }}
+                                  />
+                                )}
+                              </div>
                             </div>
-                            <div className="font-black text-white text-sm">{mode.label}</div>
-                            <div className="text-white/40 text-xs mt-0.5">{mode.desc}</div>
+
+                            {/* Back Face */}
+                            <div
+                              className="absolute inset-0 h-full min-h-[124px] p-3.5 rounded-xl border bg-slate-950/95 flex flex-col justify-between [backface-visibility:hidden]"
+                              style={{ transform: 'rotateY(180deg)', borderColor: `${mode.color}65` }}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-black uppercase tracking-wider truncate" style={{ color: mode.color }}>
+                                  {mode.label}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setFlippedModeId(null)
+                                  }}
+                                  className="px-1.5 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-white text-[10px] font-semibold flex items-center gap-1 flex-shrink-0"
+                                >
+                                  <RotateCw className="w-2.5 h-2.5" /> Front
+                                </button>
+                              </div>
+                              <p className="text-xs text-white/75 leading-snug line-clamp-3">
+                                {mode.detail}
+                              </p>
+                              <span className="text-[10px] font-bold text-white/45">
+                                {mode.id === 'study_clash' || mode.id === 'arena_3d' ? 'Click card to open room →' : 'Click card to select mode'}
+                              </span>
+                            </div>
                           </div>
-                          {isSelected && (
-                            <div className="absolute top-2 right-2 w-2 h-2 rounded-full animate-pulse"
-                              style={{ background: mode.color }} />
-                          )}
-                        </button>
+                        </div>
                       )
                     })}
+
+                    {/* 10th Mode: Featured Full-Width Mixed Mode Banner (no orphan card) */}
+                    {(() => {
+                      const mixed = GAME_MODES[9]
+                      const MixedIcon = mixed.icon
+                      const isSelected = selectedMode === mixed.id
+                      const isFlipped = flippedModeId === mixed.id
+                      return (
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => setSelectedMode(mixed.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              setSelectedMode(mixed.id)
+                            }
+                          }}
+                          className={`sm:col-span-2 lg:col-span-3 cursor-pointer p-3.5 rounded-xl border transition-all flex flex-wrap items-center justify-between gap-3 relative overflow-hidden ${
+                            isSelected
+                              ? 'border-orange-400/70 bg-gradient-to-r from-orange-950/45 via-slate-950/90 to-rose-950/35'
+                              : 'border-white/10 bg-gradient-to-r from-orange-950/20 via-black/40 to-transparent hover:border-orange-400/40'
+                          }`}
+                          style={isSelected ? { boxShadow: `0 0 22px ${mixed.color}30` } : {}}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div
+                              className="w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0"
+                              style={{ background: `${mixed.color}25`, border: `1px solid ${mixed.color}50` }}
+                            >
+                              <MixedIcon className="w-5 h-5" style={{ color: mixed.color }} />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="font-black text-white text-sm">{mixed.label}</span>
+                                <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-orange-500/20 text-orange-300 border border-orange-500/30">
+                                  {mixed.tag}
+                                </span>
+                              </div>
+                              <p className="text-xs text-white/60 mt-0.5 truncate">
+                                {isFlipped ? mixed.detail : mixed.desc}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 flex-shrink-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setFlippedModeId(isFlipped ? null : mixed.id)
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 text-white/65 hover:text-white text-[11px] font-semibold flex items-center gap-1"
+                            >
+                              <RotateCw className="w-3 h-3" /> {isFlipped ? 'Summary' : 'Rules'}
+                            </button>
+                            {isSelected && (
+                              <span className="text-[11px] font-black text-orange-300 flex items-center gap-1">
+                                <span className="w-2 h-2 rounded-full bg-orange-400 animate-pulse" /> Selected
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })()}
                   </div>
                 </div>
 
@@ -1136,23 +1367,34 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                   </div>
                 )}
 
-                {/* Color Match Battle Engine Rules & Concept Guide */}
+                {/* Color Match Battle Engine Rules & Concept Guide (Foldable) */}
                 {selectedMode === 'color' && (
-                  <div className="arena-card p-5 border-rose-500/40 bg-rose-950/20 space-y-4 animate-in fade-in">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="text-white font-black text-sm flex items-center gap-2">
-                        <Palette className="w-4 h-4 text-rose-400" />
-                        COLOR MATCH BATTLE ENGINE: RULES & CONCEPT GUIDE
-                      </h3>
-                      <div className="flex items-center gap-2">
-                        <Badge className="bg-rose-500/20 text-rose-300 border-rose-500/40 text-[10px]">
-                          Python Procedural Engine
-                        </Badge>
-                        <Badge className="bg-indigo-500/20 text-indigo-300 border-indigo-500/40 text-[10px]">
-                          6-Tier Progression
-                        </Badge>
+                  <div className="arena-card border-rose-500/40 bg-rose-950/20 overflow-hidden animate-in fade-in">
+                    <button
+                      type="button"
+                      onClick={() => setShowColorGuide((prev) => !prev)}
+                      className="w-full p-4 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-white/[0.02] transition-colors"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Palette className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                        <span className="text-white font-black text-sm truncate">
+                          Color Match Battle Engine: Rules &amp; 6-Tier Guide
+                        </span>
                       </div>
-                    </div>
+                      <div className="flex items-center gap-2 flex-shrink-0">
+                        <Badge className="bg-rose-500/20 text-rose-300 border-rose-500/40 text-[10px]">
+                          {showColorGuide ? 'Hide Guide' : 'View Rules & Tiers'}
+                        </Badge>
+                        {showColorGuide ? (
+                          <ChevronUp className="w-4 h-4 text-white/60" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4 text-white/60" />
+                        )}
+                      </div>
+                    </button>
+
+                    {showColorGuide && (
+                      <div className="px-4 sm:px-5 pb-5 pt-2 border-t border-white/10 space-y-4">
 
                     {/* Rules Banner */}
                     <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 text-xs text-white/80 space-y-1.5">
@@ -1249,30 +1491,73 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                         <span className="w-5 h-5 rounded-md shadow-sm border border-white/20" style={{ backgroundColor: '#EC4899' }} title="#EC4899 Magenta" />
                       </div>
                     </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
                 {/* Battle Type */}
-                <div className="arena-card p-5">
-                  <h2 className="text-white font-black text-lg mb-4 flex items-center gap-2">
-                    <Swords className="w-5 h-5 text-violet-400" /> BATTLE TYPE
-                  </h2>
-                  <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-                    {BATTLE_TYPES.map(bt => (
-                      <button
-                        key={bt.id}
-                        onClick={() => setSelectedBattleType(bt.id)}
-                        className={`p-3 rounded-xl border transition-all text-center ${
-                          selectedBattleType === bt.id
-                            ? 'border-violet-500 bg-violet-500/20 text-white'
-                            : 'border-white/10 text-white/50 hover:border-white/20 hover:text-white/80'
-                        }`}
-                      >
-                        <div className="text-2xl mb-1">{bt.icon}</div>
-                        <div className="text-xs font-black">{bt.label}</div>
-                        <div className="text-[10px] text-white/40 mt-0.5 hidden md:block">{bt.desc}</div>
-                      </button>
-                    ))}
+                <div className="arena-card p-4 sm:p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                    <div>
+                      <h2 className="text-white font-black text-base sm:text-lg flex items-center gap-2">
+                        <Swords className="w-5 h-5 text-violet-400" /> BATTLE TYPE
+                      </h2>
+                      <p className="text-[11px] text-white/45 mt-0.5">
+                        Choose solo practice, live duels, squad clashes, or brackets
+                      </p>
+                    </div>
+                    <span className="text-[11px] font-bold text-violet-300 bg-violet-500/15 border border-violet-500/30 px-2.5 py-1 rounded-full">
+                      {BATTLE_TYPES.find(b => b.id === selectedBattleType)?.label}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                    {BATTLE_TYPES.map(bt => {
+                      const BtIcon = bt.lucideIcon
+                      const isSelected = selectedBattleType === bt.id
+                      return (
+                        <button
+                          key={bt.id}
+                          type="button"
+                          onClick={() => (bt.id === 'tournament' ? openTournamentSection() : setSelectedBattleType(bt.id))}
+                          className={`relative overflow-hidden p-3 rounded-xl border transition-all text-left sm:text-center flex sm:flex-col items-center gap-3 sm:gap-2 ${
+                            isSelected
+                              ? 'border-white/35 bg-white/[0.09] text-white'
+                              : 'border-white/10 bg-white/[0.02] text-white/60 hover:border-white/25 hover:bg-white/[0.05] hover:text-white/90'
+                          }`}
+                          style={isSelected ? { boxShadow: `0 0 20px ${bt.color}30`, borderColor: `${bt.color}80` } : {}}
+                        >
+                          <div
+                            className="absolute inset-x-0 top-0 h-[2px] opacity-80"
+                            style={{ background: isSelected ? `linear-gradient(90deg, transparent, ${bt.color}, transparent)` : 'transparent' }}
+                          />
+                          <div
+                            className="w-9 h-9 rounded-lg flex items-center justify-center flex-shrink-0"
+                            style={{ background: `${bt.color}22`, border: `1px solid ${bt.color}45` }}
+                          >
+                            <BtIcon className="w-4 h-4" style={{ color: bt.color }} />
+                          </div>
+                          <div className="min-w-0 flex-1 sm:flex-none">
+                            <div className="flex sm:flex-col items-center gap-1.5 sm:gap-0.5">
+                              <span className="text-xs font-black text-white leading-tight">{bt.label}</span>
+                              <span
+                                className="text-[9px] font-bold uppercase tracking-wider"
+                                style={{ color: bt.color }}
+                              >
+                                {bt.tag}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-white/45 mt-0.5 leading-tight">{bt.desc}</div>
+                          </div>
+                          {isSelected && (
+                            <span
+                              className="sm:absolute sm:top-2 sm:right-2 w-2 h-2 rounded-full animate-pulse flex-shrink-0"
+                              style={{ background: bt.color }}
+                            />
+                          )}
+                        </button>
+                      )
+                    })}
                   </div>
                 </div>
 
@@ -1440,26 +1725,58 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                 )}
 
                 {/* Difficulty */}
-                <div className="arena-card p-5">
-                  <h2 className="text-white font-black text-lg mb-4 flex items-center gap-2">
-                    <Shield className="w-5 h-5 text-cyan-400" /> DIFFICULTY
-                  </h2>
-                  <div className="grid grid-cols-3 md:grid-cols-6 gap-2">
-                    {DIFFICULTIES.map(d => (
-                      <button
-                        key={d.id}
-                        onClick={() => setSelectedDifficulty(d.id)}
-                        className={`py-3 px-2 rounded-xl border transition-all text-center ${
-                          selectedDifficulty === d.id
-                            ? 'border-white/30 bg-white/10 text-white scale-105'
-                            : 'border-white/10 text-white/50 hover:text-white/80'
-                        }`}
-                        style={selectedDifficulty === d.id ? { boxShadow: `0 0 15px ${d.color}40`, borderColor: `${d.color}80` } : {}}
-                      >
-                        <div className="text-xl mb-1">{d.icon}</div>
-                        <div className="text-[11px] font-black">{d.label}</div>
-                      </button>
-                    ))}
+                <div className="arena-card p-4 sm:p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                    <div>
+                      <h2 className="text-white font-black text-base sm:text-lg flex items-center gap-2">
+                        <Shield className="w-5 h-5 text-cyan-400" /> DIFFICULTY
+                      </h2>
+                      <p className="text-[11px] text-white/45 mt-0.5">
+                        Higher tiers scale challenge intensity and XP multipliers
+                      </p>
+                    </div>
+                    <span className="text-[11px] font-bold text-cyan-300 bg-cyan-500/15 border border-cyan-500/30 px-2.5 py-1 rounded-full">
+                      {DIFFICULTIES.find(d => d.id === selectedDifficulty)?.label} • {DIFFICULTIES.find(d => d.id === selectedDifficulty)?.xpBoost}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                    {DIFFICULTIES.map(d => {
+                      const isSelected = selectedDifficulty === d.id
+                      return (
+                        <button
+                          key={d.id}
+                          type="button"
+                          onClick={() => setSelectedDifficulty(d.id)}
+                          className={`relative overflow-hidden py-3 px-2.5 rounded-xl border transition-all text-center flex flex-col items-center gap-1.5 ${
+                            isSelected
+                              ? 'border-white/35 bg-white/[0.09] text-white'
+                              : 'border-white/10 bg-white/[0.02] text-white/55 hover:border-white/25 hover:bg-white/[0.05] hover:text-white/90'
+                          }`}
+                          style={isSelected ? { boxShadow: `0 0 18px ${d.color}35`, borderColor: `${d.color}85` } : {}}
+                        >
+                          <div
+                            className="absolute inset-x-0 top-0 h-[2px]"
+                            style={{ background: isSelected ? `linear-gradient(90deg, transparent, ${d.color}, transparent)` : 'transparent' }}
+                          />
+                          <div
+                            className="w-7 h-7 rounded-full flex items-center justify-center"
+                            style={{ background: `${d.color}20`, border: `1px solid ${d.color}55` }}
+                          >
+                            <span
+                              className={`w-2.5 h-2.5 rounded-full ${isSelected ? 'animate-pulse' : ''}`}
+                              style={{ background: d.color, boxShadow: `0 0 8px ${d.color}` }}
+                            />
+                          </div>
+                          <div className="text-xs font-black text-white leading-tight">{d.label}</div>
+                          <div className="text-[10px] font-bold" style={{ color: d.color }}>
+                            {d.xpBoost}
+                          </div>
+                          <div className="text-[9px] text-white/40 uppercase tracking-wider font-semibold">
+                            {d.tier}
+                          </div>
+                        </button>
+                      )
+                    })}
                   </div>
                 </div>
 
@@ -1541,43 +1858,61 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                   </div>
                 )}
 
-                {/* Launch Button */}
-                <button
-                  onClick={handleStartBattle}
-                  disabled={arenaApprovalStatus !== 'approved' || isSearchingMatch}
-                  className={`w-full py-5 rounded-2xl font-black text-xl text-white relative overflow-hidden group transition-all ${
-                    arenaApprovalStatus === 'approved' && !isSearchingMatch
-                      ? 'hover:scale-[1.02] active:scale-[0.98] cursor-pointer'
-                      : 'opacity-50 cursor-not-allowed'
-                  }`}
-                  style={arenaApprovalStatus === 'approved' && !isSearchingMatch ? { background: 'linear-gradient(135deg, #6366f1, #8b5cf6, #ec4899)', boxShadow: '0 0 30px rgba(99,102,241,0.5)' } : { background: '#4b5563' }}
-                >
-                  <div className="absolute inset-0 bg-white/10 opacity-0 group-hover:opacity-100 transition-opacity" />
-                  <div className="relative flex items-center justify-center gap-3">
-                    {arenaApprovalStatus !== 'approved' ? (
-                      <>
-                        <Lock className="w-6 h-6" />
-                        ARENA LOCKED
-                      </>
-                    ) : isSearchingMatch ? (
-                      <>
-                        <Loader2 className="w-6 h-6 animate-spin text-white" />
-                        WAITING FOR OPPONENT IN QUEUE...
-                      </>
-                    ) : (
-                      <>
-                        <Play className="w-6 h-6" />
-                        {selectedBattleType === 'pve' ? 'CHALLENGE AI BOSS' :
-                         selectedBattleType === '1v1' ? 'FIND 1v1 OPPONENT' :
-                         selectedBattleType === 'team' ? `START ${teamSize}v${teamSize} TEAM BATTLE` :
-                         selectedBattleType === 'private' ? (privateSubTab === 'create' ? 'START PRIVATE ROOM' : 'JOIN PRIVATE ROOM') :
-                         selectedBattleType === 'tournament' ? 'OPEN EVENTS & TOURNAMENTS' :
-                         'START BATTLE'}
-                        <ChevronRight className="w-6 h-6" />
-                      </>
-                    )}
+                {/* Match Summary + Launch Button */}
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-white/[0.04] border border-white/10 text-xs">
+                    <span className="text-white/55 font-semibold">Selected Loadout:</span>
+                    <div className="flex flex-wrap items-center gap-1.5 font-bold">
+                      <span className="px-2 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                        {GAME_MODES.find(m => m.id === selectedMode)?.label || selectedMode}
+                      </span>
+                      <span className="text-white/30">•</span>
+                      <span className="px-2 py-0.5 rounded-md bg-violet-500/20 text-violet-300 border border-violet-500/30">
+                        {BATTLE_TYPES.find(b => b.id === selectedBattleType)?.label || selectedBattleType}
+                      </span>
+                      <span className="text-white/30">•</span>
+                      <span className="px-2 py-0.5 rounded-md bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 capitalize">
+                        {selectedDifficulty}
+                      </span>
+                    </div>
                   </div>
-                </button>
+                  <button
+                    onClick={handleStartBattle}
+                    disabled={arenaApprovalStatus !== 'approved' || isSearchingMatch}
+                    className={`w-full py-4 sm:py-5 rounded-2xl font-black text-lg sm:text-xl text-white relative overflow-hidden group transition-all ${
+                      arenaApprovalStatus === 'approved' && !isSearchingMatch
+                        ? 'hover:scale-[1.01] active:scale-[0.99] cursor-pointer'
+                        : 'opacity-50 cursor-not-allowed'
+                    }`}
+                    style={arenaApprovalStatus === 'approved' && !isSearchingMatch ? { background: 'linear-gradient(135deg, #6366f1, #8b5cf6, #ec4899)', boxShadow: '0 0 30px rgba(99,102,241,0.45)' } : { background: '#4b5563' }}
+                  >
+                    <div className="absolute inset-0 bg-white/10 opacity-0 group-hover:opacity-100 transition-opacity" />
+                    <div className="relative flex items-center justify-center gap-3">
+                      {arenaApprovalStatus !== 'approved' ? (
+                        <>
+                          <Lock className="w-6 h-6" />
+                          ARENA LOCKED
+                        </>
+                      ) : isSearchingMatch ? (
+                        <>
+                          <Loader2 className="w-6 h-6 animate-spin text-white" />
+                          WAITING FOR OPPONENT IN QUEUE...
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-6 h-6" />
+                          {selectedBattleType === 'pve' ? 'CHALLENGE AI BOSS' :
+                           selectedBattleType === '1v1' ? 'FIND 1v1 OPPONENT' :
+                           selectedBattleType === 'team' ? `START ${teamSize}v${teamSize} TEAM BATTLE` :
+                           selectedBattleType === 'private' ? (privateSubTab === 'create' ? 'START PRIVATE ROOM' : 'JOIN PRIVATE ROOM') :
+                           selectedBattleType === 'tournament' ? 'OPEN EVENTS & TOURNAMENTS' :
+                           'START BATTLE'}
+                          <ChevronRight className="w-6 h-6" />
+                        </>
+                      )}
+                    </div>
+                  </button>
+                </div>
               </div>
 
               {/* Right: Stats Sidebar */}
@@ -1586,23 +1921,30 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                 {arenaUser && (
                   <div className="arena-card p-4">
                     <div className="flex items-center gap-3 mb-4">
-                      <div className="relative">
+                      <div className="relative flex-shrink-0">
                         <img
-                          src={arenaUser.avatar}
+                          src={resolveArenaAvatar(arenaUser.avatar, arenaUser.name)}
                           alt={arenaUser.name}
-                          className="w-14 h-14 rounded-xl object-cover"
+                          onError={(e) => {
+                            const fallback = buildFallbackArenaAvatar(arenaUser.name)
+                            if (e.currentTarget.src !== fallback) e.currentTarget.src = fallback
+                          }}
+                          className="w-14 h-14 rounded-xl object-cover border border-white/15"
                         />
-                        <div className="absolute -bottom-1 -right-1 text-sm">
-                          {RANK_ICONS[arenaUser.arenaRank]}
+                        <div className="absolute -bottom-1 -right-1 text-xs bg-slate-950/90 border border-white/15 rounded-full w-5 h-5 flex items-center justify-center">
+                          {RANK_ICONS[arenaUser.arenaRank] || '🥉'}
                         </div>
                       </div>
                       <div className="flex-1 min-w-0">
                         <div className="text-white font-black truncate">{arenaUser.name}</div>
-                        <div className="text-xs text-white/40 font-medium">{arenaUser.arenaRank} • Lv.{arenaUser.level}</div>
-                        <div className="flex gap-2 mt-1">
-                          {arenaUser.badges.slice(0, 4).map((b, i) => (
-                            <span key={i} className="text-sm">{b}</span>
-                          ))}
+                        <div className="text-xs text-white/45 font-medium">{arenaUser.arenaRank} • Lv.{arenaUser.level}</div>
+                        <div className="flex gap-1.5 mt-1">
+                          {arenaUser.badges
+                            .filter((b) => typeof b === 'string' && !b.includes('?') && !/[Ãð]/.test(b))
+                            .slice(0, 4)
+                            .map((b, i) => (
+                              <span key={i} className="text-sm">{b}</span>
+                            ))}
                         </div>
                       </div>
                     </div>
@@ -1717,7 +2059,11 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
 
           {/* ===== TOURNAMENT ===== */}
           <TabsContent value="tournament" className="animate-in fade-in duration-300">
-            {arenaUser && <StudentTournaments user={arenaUser} />}
+            <StudentTournaments
+              user={arenaUser || { id: userId || 'guest', name: 'Player', avatar: '' }}
+              initialMode={selectedMode}
+              initialDifficulty={selectedDifficulty}
+            />
           </TabsContent>
 
           {/* ===== ACHIEVEMENTS ===== */}
@@ -1992,14 +2338,26 @@ export function BattleArena({ userId, userEmail, isAdmin = false }: BattleArenaP
                 </Badge>
                 <div className="flex items-center justify-center gap-4 py-2">
                   <div className="text-center">
-                    <img src={arenaUser?.avatar} alt="You" className="w-14 h-14 rounded-2xl mx-auto object-cover border-2 border-indigo-500" />
+                    <img
+                      src={resolveArenaAvatar(arenaUser?.avatar, arenaUser?.name)}
+                      alt={arenaUser?.name || 'You'}
+                      onError={(e) => {
+                        const fallback = buildFallbackArenaAvatar(arenaUser?.name)
+                        if (e.currentTarget.src !== fallback) e.currentTarget.src = fallback
+                      }}
+                      className="w-14 h-14 rounded-2xl mx-auto object-cover border-2 border-indigo-500"
+                    />
                     <div className="text-xs font-bold text-white mt-1 max-w-[80px] truncate">{arenaUser?.name}</div>
                   </div>
                   <span className="font-black text-rose-500 text-lg">VS</span>
                   <div className="text-center">
                     <img
-                      src={matchedOpponent.avatar || `https://ui-avatars.com/api/?name=${encodeURIComponent(matchedOpponent.name)}&background=ef4444&color=fff`}
+                      src={resolveArenaAvatar(matchedOpponent.avatar, matchedOpponent.name)}
                       alt={matchedOpponent.name}
+                      onError={(e) => {
+                        const fallback = buildFallbackArenaAvatar(matchedOpponent.name)
+                        if (e.currentTarget.src !== fallback) e.currentTarget.src = fallback
+                      }}
                       className="w-14 h-14 rounded-2xl mx-auto object-cover border-2 border-rose-500"
                     />
                     <div className="text-xs font-bold text-white mt-1 max-w-[90px] truncate">{matchedOpponent.name}</div>

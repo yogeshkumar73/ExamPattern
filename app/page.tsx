@@ -1,16 +1,41 @@
 "use client"
 
 import React from "react"
-import ExamAnalyzer from "@/components/exam-analyzer"
+import dynamic from "next/dynamic"
 import { useNav } from "@/hooks/use-nav"
 import { HomeHeroSlider } from "@/components/home-hero-slider"
-import { HomeStudentEngagement } from "@/components/home-student-engagement"
-import { PracticePlatformShowcase } from "@/components/practice-platform-showcase"
-import { PlatformVision } from "@/components/platform-vision"
-import { VisionSlider } from "@/components/vision-slider"
 import { Brain, ChevronLeft, ExternalLink, Sparkles, Swords, Code2, GraduationCap, ShieldCheck, HeartHandshake } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+
+function SectionLoader({ label = "Loading workspace..." }: { label?: string }) {
+  return (
+    <div className="w-full py-16 flex flex-col items-center justify-center gap-3 text-muted-foreground">
+      <div className="w-8 h-8 rounded-full border-2 border-primary border-t-transparent animate-spin" />
+      <span className="text-xs font-semibold tracking-wide">{label}</span>
+    </div>
+  )
+}
+
+const ExamAnalyzer = dynamic(() => import("@/components/exam-analyzer"), {
+  loading: () => <SectionLoader label="Loading workspace..." />,
+})
+const HomeStudentEngagement = dynamic(
+  () => import("@/components/home-student-engagement").then((m) => m.HomeStudentEngagement),
+  { loading: () => <SectionLoader label="Loading activity stats..." /> }
+)
+const PracticePlatformShowcase = dynamic(
+  () => import("@/components/practice-platform-showcase").then((m) => m.PracticePlatformShowcase),
+  { loading: () => <SectionLoader label="Loading practice showcase..." /> }
+)
+const PlatformVision = dynamic(
+  () => import("@/components/platform-vision").then((m) => m.PlatformVision),
+  { loading: () => <SectionLoader label="Loading platform vision..." /> }
+)
+const VisionSlider = dynamic(
+  () => import("@/components/vision-slider").then((m) => m.VisionSlider),
+  { loading: () => <SectionLoader label="Loading vision slider..." /> }
+)
 
 export default function Home() {
   const { currentStep, setStep } = useNav()

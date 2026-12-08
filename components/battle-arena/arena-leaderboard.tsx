@@ -35,10 +35,45 @@ function computeRankTier(points: number): string {
   return 'Bronze';
 }
 
+function buildFallbackAvatar(name?: string): string {
+  return `https://ui-avatars.com/api/?name=${encodeURIComponent(name || 'Student')}&background=6366f1&color=fff`
+}
+
+function resolveAvatarUrl(rawAvatar: unknown, name?: string): string {
+  if (typeof rawAvatar === 'string') {
+    const trimmed = rawAvatar.trim()
+    if (
+      trimmed.startsWith('http://') ||
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('data:image/') ||
+      trimmed.startsWith('/')
+    ) {
+      return trimmed
+    }
+  }
+  return buildFallbackAvatar(name)
+}
+
+function resolvePlayerName(rawName: unknown, isCurrentUser: boolean, currentUserName?: string): string {
+  if (typeof rawName === 'string') {
+    const trimmed = rawName.trim()
+    if (trimmed.length > 0 && trimmed.toLowerCase() !== 'unknown') {
+      return trimmed
+    }
+  }
+  if (isCurrentUser && typeof currentUserName === 'string' && currentUserName.trim().length > 0) {
+    return currentUserName.trim()
+  }
+  return 'Student Player'
+}
+
 // Process and dynamically rank real users from DB without fake bots or static dummy data
 function processRealLeaderboard(
   category: string,
-  backendData: any[] = []
+  backendData: any[] = [],
+  currentUserId?: string,
+  currentUserName?: string,
+  currentUserEmail?: string
 ) {
   if (!Array.isArray(backendData) || backendData.length === 0) {
     return []
@@ -46,6 +81,13 @@ function processRealLeaderboard(
 
   // 1. Map only real registered users from DB
   const mapped = backendData.map((player) => {
+    const uid = String(player.userId ?? player._id ?? '')
+    const email = typeof player.email === 'string' ? player.email : ''
+    const isCurrentUser =
+      Boolean(currentUserId && uid && uid === String(currentUserId)) ||
+      Boolean(currentUserEmail && email && email.toLowerCase() === currentUserEmail.toLowerCase())
+
+    const name = resolvePlayerName(player.name, isCurrentUser, currentUserName)
     const wins = Number(player.wins ?? 0)
     const losses = Number(player.losses ?? 0)
     const totalBattles = Number(player.totalBattles ?? (wins + losses))
@@ -59,16 +101,18 @@ function processRealLeaderboard(
 
     // Clean corrupted badges from DB if any
     const rawBadges = Array.isArray(player.badges) ? player.badges : []
-    const cleanBadges = rawBadges.filter((b: any) => typeof b === 'string' && b.trim().length > 0 && !b.includes('?'))
+    const cleanBadges = rawBadges.filter(
+      (b: any) => typeof b === 'string' && b.trim().length > 0 && !b.includes('?') && !/[Ãð]/.test(b)
+    )
     const badges = cleanBadges.length > 0 ? cleanBadges : (wins > 5 ? ['🏆', '🔥'] : wins > 0 ? ['⚔️'] : ['⭐'])
 
     return {
-      userId: String(player.userId ?? player._id ?? ''),
-      name: player.name || 'Student Player',
-      email: player.email || '',
-      avatar: player.avatar || player.photoUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(player.name || 'User')}&background=6366f1&color=fff`,
+      userId: uid,
+      name,
+      email,
+      avatar: resolveAvatarUrl(player.avatar || player.photoUrl, name),
       arenaPoints,
-      arenaRank: player.arenaRank && player.arenaRank !== 'Unranked' ? player.arenaRank : computeRankTier(arenaPoints),
+      arenaRank: computeRankTier(arenaPoints),
       xp,
       level,
       wins,
@@ -150,7 +194,13 @@ export function ArenaLeaderboard({
       const data = await res.json()
       let list: any[] = []
       if (data.leaderboard && Array.isArray(data.leaderboard) && data.leaderboard.length > 0) {
-        list = processRealLeaderboard(activeCategory, data.leaderboard)
+        list = processRealLeaderboard(
+          activeCategory,
+          data.leaderboard,
+          currentUserId,
+          currentUserName || currentUser?.name,
+          currentUserEmail || currentUser?.email
+        )
       } else {
         list = []
       }
@@ -169,7 +219,7 @@ export function ArenaLeaderboard({
       setIsUpdating(false)
       setTimeout(() => setAnimate(true), 60)
     }
-  }, [activeCategory])
+  }, [activeCategory, currentUserId, currentUserName, currentUserEmail, currentUser?.name, currentUser?.email])
 
   // Category switch or external refreshTrigger
   useEffect(() => {
@@ -195,6 +245,11 @@ export function ArenaLeaderboard({
 
   const top3 = leaderboard.slice(0, 3)
   const rest = leaderboard.slice(3, 10) // Exactly ranks 4 to 10
+  const currentUserEntry = leaderboard.find(
+    (p) =>
+      (currentUserId && p.userId && String(p.userId) === String(currentUserId)) ||
+      (currentUserEmail && p.email && p.email.toLowerCase() === currentUserEmail.toLowerCase())
+  )
 
   const minutes = Math.floor(secondsUntilUpdate / 60)
   const seconds = secondsUntilUpdate % 60
@@ -235,13 +290,17 @@ export function ArenaLeaderboard({
             </div>
           </div>
 
-          <div className="flex items-end justify-center gap-4">
+          <div className="flex items-end justify-center gap-3 sm:gap-5">
             {PODIUM_CONFIG.filter(cfg => cfg.pos <= top3.length).map(({ pos, size, bgFrom, bgTo, medal, z }) => {
               const player = top3[pos - 1]
               if (!player) return null
               const isCurrentUser =
                 (currentUserId && player.userId && String(player.userId) === String(currentUserId)) ||
                 (currentUserEmail && player.email && player.email.toLowerCase() === currentUserEmail.toLowerCase())
+              const displayScore =
+                activeCategory === 'global'
+                  ? player.arenaPoints
+                  : (player.categoryXP ?? player.xp ?? player.arenaPoints)
 
               return (
                 <div 
@@ -254,6 +313,10 @@ export function ArenaLeaderboard({
                     <img
                       src={player.avatar}
                       alt={player.name}
+                      onError={(e) => {
+                        const fallback = buildFallbackAvatar(player.name)
+                        if (e.currentTarget.src !== fallback) e.currentTarget.src = fallback
+                      }}
                       className={`w-16 h-16 rounded-2xl border-2 object-cover shadow-lg transition-transform group-hover:ring-4 group-hover:ring-indigo-500/50 ${
                         isCurrentUser ? 'border-indigo-400 ring-2 ring-indigo-500/50' : 'border-white/20'
                       }`}
@@ -261,24 +324,24 @@ export function ArenaLeaderboard({
                     <div className="absolute inset-0 bg-black/50 rounded-2xl opacity-0 group-hover:opacity-100 flex items-center justify-center text-[9px] font-black text-white transition-opacity">
                       VISIT
                     </div>
-                    <div className="absolute -top-3 left-1/2 -translate-x-1/2 text-2xl">{medal}</div>
-                    <div className="absolute -bottom-1 -right-1 text-xs bg-black/60 rounded-full px-1">
-                      {RANK_ICONS[player.arenaRank] || '⬜'}
+                    <div className="absolute -top-3.5 left-1/2 -translate-x-1/2 text-2xl drop-shadow">{medal}</div>
+                    <div className="absolute -bottom-1.5 -right-1.5 text-[11px] bg-slate-950/90 border border-white/15 rounded-full w-5 h-5 flex items-center justify-center">
+                      {RANK_ICONS[player.arenaRank] || '🥉'}
                     </div>
                   </div>
-                  <div className="text-white font-black text-sm text-center mb-1 max-w-[120px] truncate flex items-center justify-center gap-1 group-hover:text-indigo-300 transition-colors">
-                    <span className={isCurrentUser ? 'text-indigo-300' : 'text-white'}>{player.name}</span>
+                  <div className="text-white font-black text-sm text-center mb-1 max-w-[130px] flex items-center justify-center gap-1 group-hover:text-indigo-300 transition-colors">
+                    <span className={`truncate ${isCurrentUser ? 'text-indigo-300' : 'text-white'}`}>{player.name}</span>
                     {isCurrentUser && (
-                      <span className="bg-indigo-500/20 text-indigo-300 px-1 py-0.5 rounded text-[9px] font-bold border border-indigo-500/30">
+                      <span className="bg-indigo-500/20 text-indigo-300 px-1 py-0.5 rounded text-[9px] font-bold border border-indigo-500/30 flex-shrink-0">
                         YOU
                       </span>
                     )}
                   </div>
                   <div className="text-xs font-bold text-yellow-400/90 mb-3">
-                    {(activeCategory === 'global' ? player.arenaPoints : (player.categoryXP || player.arenaPoints)).toLocaleString()} pts
+                    {displayScore.toLocaleString()} pts
                   </div>
                   <div
-                    className={`w-24 ${size} rounded-t-2xl flex items-center justify-center text-2xl font-black text-white shadow-2xl transition-all duration-300`}
+                    className={`w-20 sm:w-24 ${size} rounded-t-2xl flex items-center justify-center text-xl sm:text-2xl font-black text-white shadow-2xl transition-all duration-300`}
                     style={{ background: `linear-gradient(180deg, ${bgFrom}, ${bgTo})`, boxShadow: `0 -4px 20px ${bgTo}60` }}
                   >
                     #{pos}
@@ -286,6 +349,44 @@ export function ArenaLeaderboard({
                 </div>
               )
             })}
+          </div>
+        </div>
+      )}
+
+      {/* Logged-in User Current Rank Highlight (when outside top 10 or quick glance) */}
+      {currentUserEntry && currentUserEntry.rank > 10 && (
+        <div
+          onClick={() => handleVisitProfile(currentUserEntry)}
+          className="arena-card p-3.5 border border-indigo-500/40 bg-indigo-500/10 flex items-center justify-between gap-3 cursor-pointer hover:bg-indigo-500/15 transition-colors"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="px-2.5 py-1 rounded-lg bg-indigo-500/25 border border-indigo-400/40 text-indigo-200 font-black text-xs">
+              Your Rank #{currentUserEntry.rank}
+            </span>
+            <img
+              src={currentUserEntry.avatar}
+              alt={currentUserEntry.name}
+              onError={(e) => {
+                const fallback = buildFallbackAvatar(currentUserEntry.name)
+                if (e.currentTarget.src !== fallback) e.currentTarget.src = fallback
+              }}
+              className="w-8 h-8 rounded-lg object-cover border border-indigo-400/40 flex-shrink-0"
+            />
+            <div className="min-w-0">
+              <div className="text-sm font-black text-white truncate">{currentUserEntry.name}</div>
+              <div className="text-[11px] text-white/60">
+                {currentUserEntry.arenaRank} • {currentUserEntry.wins}W / {currentUserEntry.losses}L
+              </div>
+            </div>
+          </div>
+          <div className="text-right flex-shrink-0">
+            <div className="text-sm font-black text-yellow-400">
+              {(activeCategory === 'global'
+                ? currentUserEntry.arenaPoints
+                : (currentUserEntry.categoryXP ?? currentUserEntry.xp ?? currentUserEntry.arenaPoints)
+              ).toLocaleString()}{' '}
+              pts
+            </div>
           </div>
         </div>
       )}
@@ -364,7 +465,15 @@ export function ArenaLeaderboard({
 
                   {/* Avatar */}
                   <div className="relative flex-shrink-0">
-                    <img src={player.avatar} alt={player.name} className="w-10 h-10 rounded-xl object-cover transition-transform group-hover:scale-105" />
+                    <img
+                      src={player.avatar}
+                      alt={player.name}
+                      onError={(e) => {
+                        const fallback = buildFallbackAvatar(player.name)
+                        if (e.currentTarget.src !== fallback) e.currentTarget.src = fallback
+                      }}
+                      className="w-10 h-10 rounded-xl object-cover transition-transform group-hover:scale-105"
+                    />
                     <div className="absolute -bottom-1 -right-1 text-xs">
                       {RANK_ICONS[player.arenaRank] || ''}
                     </div>
@@ -417,10 +526,10 @@ export function ArenaLeaderboard({
                   {/* Points in descending order */}
                   <div className="text-right">
                     <div className="font-black text-white text-base">
-                      {activeCategory === 'global'
-                        ? player.arenaPoints.toLocaleString()
-                        : (player.categoryXP || player.xp || player.arenaPoints).toLocaleString()
-                      }
+                      {(activeCategory === 'global'
+                        ? player.arenaPoints
+                        : (player.categoryXP ?? player.xp ?? player.arenaPoints)
+                      ).toLocaleString()}
                     </div>
                     <div className="text-[10px] text-white/30 uppercase font-mono">pts</div>
                   </div>

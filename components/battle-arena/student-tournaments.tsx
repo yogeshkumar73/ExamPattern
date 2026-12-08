@@ -15,6 +15,8 @@ import type { TournamentRoomState } from "@/lib/types/tournament"
 
 interface StudentTournamentsProps {
   user: any
+  initialMode?: string
+  initialDifficulty?: string
 }
 
 const GAME_MODES = [
@@ -36,7 +38,7 @@ const DIFFICULTIES = [
 
 const PRIZE_OPTIONS = [500, 1000, 2500, 5000, 10000]
 
-export function StudentTournaments({ user }: StudentTournamentsProps) {
+export function StudentTournaments({ user, initialMode, initialDifficulty }: StudentTournamentsProps) {
   const [tournaments, setTournaments] = useState<TournamentRoomState[]>([])
   const [completedHistory, setCompletedHistory] = useState<TournamentRoomState[]>([])
   const [loading, setLoading] = useState(true)
@@ -67,8 +69,8 @@ export function StudentTournaments({ user }: StudentTournamentsProps) {
   // Create form state
   const [formData, setFormData] = useState({
     name: '',
-    mode: 'coding',
-    difficulty: 'intermediate',
+    mode: GAME_MODES.some((m) => m.id === initialMode) ? (initialMode as string) : 'coding',
+    difficulty: DIFFICULTIES.some((d) => d.id === initialDifficulty) ? (initialDifficulty as string) : 'intermediate',
     maxParticipants: 8,
     prizePool: 1000,
     firstPrizeCoins: 300,

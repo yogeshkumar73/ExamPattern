@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import dbConnect from '@/lib/mongodb';
 import { listLabQuestions } from '@/lib/services/labService';
+import { FUNDAMENTAL_CATEGORIES, FUNDAMENTAL_PROBLEMS } from '@/lib/data/labFundamentals';
 
 const FALLBACK_QUESTIONS = [
   {
@@ -41,10 +42,20 @@ export async function GET(req: Request) {
     const questions = await listLabQuestions({ category, difficulty });
     
     const result = questions.length > 0 ? questions : FALLBACK_QUESTIONS;
-    return NextResponse.json({ success: true, questions: result }, { status: 200 });
+    return NextResponse.json({
+      success: true,
+      questions: result,
+      fundamentals: FUNDAMENTAL_PROBLEMS,
+      fundamentalCategories: FUNDAMENTAL_CATEGORIES,
+    }, { status: 200 });
   } catch (error: any) {
     console.warn('Failed to load lab questions from DB, returning fallback:', error);
-    return NextResponse.json({ success: true, questions: FALLBACK_QUESTIONS }, { status: 200 });
+    return NextResponse.json({
+      success: true,
+      questions: FALLBACK_QUESTIONS,
+      fundamentals: FUNDAMENTAL_PROBLEMS,
+      fundamentalCategories: FUNDAMENTAL_CATEGORIES,
+    }, { status: 200 });
   }
 }
 

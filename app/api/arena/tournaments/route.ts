@@ -146,12 +146,15 @@ export async function POST(req: NextRequest) {
 
     // ── 1. CREATE TOURNAMENT & BROADCAST TO ALL STUDENTS ─────────────────
     if (action === 'create') {
-      if (!name || !mode) {
-        return NextResponse.json({ error: 'Name and game mode are required' }, { status: 400 });
-      }
-      if (!userId) {
+      const effectiveUserId = userId || body.hostId;
+      if (!effectiveUserId) {
         return NextResponse.json({ error: 'User ID is required' }, { status: 400 });
       }
+
+      const VALID_MODES = ['coding', 'puzzle', 'math', 'gk', 'prediction', 'color', 'custom', 'mixed'];
+      let normalizedMode = typeof mode === 'string' ? mode.trim().toLowerCase() : 'coding';
+      if (normalizedMode === 'topicdoc') normalizedMode = 'custom';
+      if (!VALID_MODES.includes(normalizedMode)) normalizedMode = 'mixed';
 
       try {
         const pool = Number(prizePool || prizeXP || 1000);
@@ -161,8 +164,8 @@ export async function POST(req: NextRequest) {
           ? new Date(startTime)
           : new Date();
         const generatedCode = `TRN-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-        const isPrivateFlag = Boolean(body.isPrivate);
-        const hasPwd = Boolean(isPrivateFlag && password && String(password).trim());
+        const hasPwd = Boolean(password && String(password).trim());
+        const isPrivateFlag = Boolean(body.isPrivate || hasPwd);
         const durationSec = Number(matchDuration) || 300;
         const expHours = Number(expiryHours) || 24;
         const calculatedExpiresAt = expiresAt ? new Date(expiresAt) : new Date(Date.now() + expHours * 3600 * 1000);
@@ -177,7 +180,7 @@ export async function POST(req: NextRequest) {
         // Debit host coins for prize pool safely
         let hostDebited = false;
         try {
-          const hostUser = await User.findById(userId);
+          const hostUser = await User.findById(effectiveUserId);
           if (hostUser) {
             if ((hostUser.coins || 0) >= totalPrizeCoins) {
               hostUser.coins = (hostUser.coins || 0) - totalPrizeCoins;
@@ -193,7 +196,7 @@ export async function POST(req: NextRequest) {
 
         let cleanTournamentName = (name || '').trim();
         if (!cleanTournamentName || cleanTournamentName.includes('@')) {
-          const modeLabel = typeof mode === 'string' ? mode.charAt(0).toUpperCase() + mode.slice(1) : 'Battle';
+          const modeLabel = normalizedMode.charAt(0).toUpperCase() + normalizedMode.slice(1);
           cleanTournamentName = `${modeLabel} Championship`;
         }
 
@@ -204,11 +207,11 @@ export async function POST(req: NextRequest) {
           normalizedDifficulty = 'intermediate';
         }
 
-        const sharedQuestions = generateTournamentQuestions(mode || 'math', normalizedDifficulty, qCount);
+        const sharedQuestions = generateTournamentQuestions(normalizedMode, normalizedDifficulty, qCount);
 
         const tournament = await Tournament.create({
           name: cleanTournamentName,
-          mode: mode || 'math',
+          mode: normalizedMode,
           difficulty: normalizedDifficulty,
           maxParticipants: Number(maxParticipants) || 8,
           matchDuration: durationSec,
@@ -233,16 +236,16 @@ export async function POST(req: NextRequest) {
           startTime: eventStartTime,
           scheduledStartTime: eventStartTime,
           status: 'open',
-          createdBy: userId,
+          createdBy: effectiveUserId,
           hostName: userName || 'Host',
           password: hasPwd ? String(password).trim() : '',
           inviteCode: generatedCode,
-          isPrivate: hasPwd,
+          isPrivate: isPrivateFlag,
           questions: sharedQuestions,
           resultsSettled: false,
           participants: [
             {
-              userId,
+              userId: effectiveUserId,
               name: userName || 'Host',
               avatar: avatar || '',
               seed: 1,

@@ -13,7 +13,7 @@ export async function listLabQuestions(filters: any = {}, limit = 50) {
   }
 }
 
-export async function queueLabExecution(payload: { userId: string; questionId: string; language: string; code: string; customInput?: string }) {
+export async function queueLabExecution(payload: { userId: string; questionId: string; language: string; code: string; customInput?: string; status?: 'Passed' | 'Failed' }) {
   try {
     const submission = await Submission.create({
       userId: payload.userId,
@@ -21,7 +21,7 @@ export async function queueLabExecution(payload: { userId: string; questionId: s
       language: payload.language,
       code: payload.code,
       customInput: payload.customInput || '',
-      status: 'Passed',
+      status: payload.status || 'Passed',
     });
     return { submission, jobId: 'job-' + Math.random().toString(36).substr(2, 9), queueStatus: 'queued' };
   } catch (error) {

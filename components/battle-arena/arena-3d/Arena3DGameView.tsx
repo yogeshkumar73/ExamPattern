@@ -46,7 +46,7 @@ import {
   Trophy,
   Users,
 } from "lucide-react"
-import { Arena3DHud } from "./Arena3DHud"
+import { Arena3DHud, type FloatingDamagePopup } from "./Arena3DHud"
 import { Arena3DVoiceBar } from "./Arena3DVoiceBar"
 import { TouchControlsOverlay } from "./TouchControlsOverlay"
 
@@ -96,7 +96,17 @@ export function Arena3DGameView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [matchResult, setMatchResult] = useState<MatchResultSummary | null>(null)
   const [damageEvents, setDamageEvents] = useState<DamageEvent[]>([])
+  const [floatingPopups, setFloatingPopups] = useState<FloatingDamagePopup[]>([])
   const [killFeed, setKillFeed] = useState<Array<{ id: string; text: string; timestamp: number }>>([])
+  const [comboCount, setComboCount] = useState(0)
+  const [targetInfo, setTargetInfo] = useState<{ name: string; dist: number; inRange: boolean } | null>(null)
+  const [cooldowns, setCooldowns] = useState({ punch: 0, kick: 0, special: 0, dodge: 0 })
+  const [engineStatus, setEngineStatus] = useState<{ mode: "python-ws" | "online-sse" | "local"; pingMs: number | null; fps: number }>({
+    mode: isOffline ? "local" : "online-sse",
+    pingMs: null,
+    fps: 60,
+  })
+  const [autoAim, setAutoAim] = useState(true)
   const [isPaused, setIsPaused] = useState(false)
   const [isMuted, setIsMuted] = useState(() => arenaSoundManager.getSettings().muted)
   const [isFullscreen, setIsFullscreen] = useState(false)
@@ -138,13 +148,69 @@ export function Arena3DGameView({
   const isPausedRef = useRef(false)
   const triggerAttackRef = useRef<(type: AttackType) => void>(() => {})
   const savedMatchRef = useRef(false)
+  const autoAimRef = useRef(true)
+  const comboRef = useRef({ count: 0, lastHitAt: 0 })
+  const pythonWsRef = useRef<WebSocket | null>(null)
+  const pythonActiveRef = useRef(false)
+  const pythonAttemptRef = useRef(0)
+  const inputSeqRef = useRef(0)
   const offlineBotsMetaRef = useRef<
     Record<string, { lastAttackAt: Record<AttackType, number>; lastDodgeAt: number; strafeDir: number; nextDecisionAt: number }>
   >({})
   const offlineStartTimeRef = useRef<number>(0)
 
   useEffect(() => {
+    autoAimRef.current = autoAim
+  }, [autoAim])
+
+  const computeStereoPan = useCallback((wx: number, wz: number): number => {
+    const ctrl = sceneCtrlRef.current
+    const myId = localPlayerIdRef.current
+    const me = myId ? roomRef.current?.players.find((p) => p.playerId === myId) : undefined
+    if (!ctrl || !me) return 0
+    const dx = wx - me.x
+    const dz = wz - me.z
+    const yaw = ctrl.getCameraYaw()
+    // Camera right vector
+    const rightX = Math.cos(yaw)
+    const rightZ = -Math.sin(yaw)
+    const lateral = dx * rightX + dz * rightZ
+    return Math.max(-0.85, Math.min(0.85, lateral / 8))
+  }, [])
+
+  const pushFloatingPopup = useCallback((x: number, y: number, z: number, dmg: number, blocked: boolean, isSpecial?: boolean) => {
+    const ctrl = sceneCtrlRef.current
+    if (!ctrl) return
+    const proj = ctrl.projectWorldToScreen(x, y + 1.1, z)
+    if (!proj.visible) return
+    const id = `fp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+    const text = blocked ? `BLOCKED -${dmg}` : isSpecial ? `⚡ -${dmg}!` : `-${dmg}`
+    const now = Date.now()
+    setFloatingPopups((prev) => [...prev.filter((p) => now - p.createdAt < 750).slice(-6), { id, x: proj.x, y: proj.y, text, blocked, isSpecial, createdAt: now }])
+    setTimeout(() => {
+      setFloatingPopups((prev) => prev.filter((p) => p.id !== id))
+    }, 760)
+  }, [])
+
+  const registerLocalHitCombo = useCallback(() => {
+    const now = Date.now()
+    if (now - comboRef.current.lastHitAt < 2300) {
+      comboRef.current.count += 1
+    } else {
+      comboRef.current.count = 1
+    }
+    comboRef.current.lastHitAt = now
+    setComboCount(comboRef.current.count)
+    if (comboRef.current.count >= 2) {
+      arenaSoundManager.playCombo(comboRef.current.count)
+    }
+  }, [])
+
+  useEffect(() => {
     isPausedRef.current = isPaused
+    if (pythonActiveRef.current && pythonWsRef.current?.readyState === WebSocket.OPEN) {
+      pythonWsRef.current.send(JSON.stringify({ type: "pause", paused: isPaused }))
+    }
   }, [isPaused])
 
   useEffect(() => {
@@ -317,7 +383,185 @@ export function Arena3DGameView({
     setLocalPlayerId(myId)
     roomRef.current = snap
     setRoom(snap)
-  }, [botCount, characterId, roomRules, user.avatar, user.id, user.name])
+    setComboCount(0)
+    setFloatingPopups([])
+    pythonActiveRef.current = false
+    pythonWsRef.current?.close()
+    pythonWsRef.current = null
+    const attemptId = ++pythonAttemptRef.current
+
+    // Attempt lightweight Python FastAPI + NumPy 30Hz WebSocket controller
+    const connectPythonEngine = async () => {
+      try {
+        const res = await fetch("/api/arena/arena-3d/python-control", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "create_solo",
+            userId: user.id,
+            name: user.name,
+            characterId,
+            botCount: clampedBots,
+            rules: { ...roomRules, countdownSeconds: 3 },
+          }),
+        })
+        const data = await res.json().catch(() => null)
+        if (attemptId !== pythonAttemptRef.current) return
+        if (!data?.success || !data?.roomId || !data?.playerId || !data?.room) return
+
+        const host = typeof window !== "undefined" ? window.location.hostname : "127.0.0.1"
+        const wsOrigin = (data.wsBase as string | undefined)?.replace("127.0.0.1", host) || `ws://${host}:8001`
+        const ws = new WebSocket(`${wsOrigin}/api/v1/arena-3d/ws/${encodeURIComponent(data.roomId)}/${encodeURIComponent(data.playerId)}`)
+        pythonWsRef.current = ws
+
+        let pingTimer: ReturnType<typeof setInterval> | null = null
+
+        ws.onopen = () => {
+          if (attemptId !== pythonAttemptRef.current) {
+            ws.close()
+            return
+          }
+          pythonActiveRef.current = true
+          localPlayerIdRef.current = data.playerId
+          setLocalPlayerId(data.playerId)
+          roomRef.current = data.room
+          setRoom(data.room)
+          const pyMe = data.room.players?.find((p: FighterState) => p.playerId === data.playerId)
+          if (pyMe) {
+            localPhysRef.current.x = pyMe.x
+            localPhysRef.current.y = pyMe.y
+            localPhysRef.current.z = pyMe.z
+            localPhysRef.current.rotY = pyMe.rotY
+          }
+          setEngineStatus((prev) => ({ ...prev, mode: "python-ws" }))
+          pingTimer = setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "ping", ts: Date.now() }))
+            }
+          }, 2000)
+        }
+
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data)
+            if (msg.type === "pong" && typeof msg.ts === "number") {
+              setEngineStatus((prev) => ({ ...prev, mode: "python-ws", pingMs: Math.max(1, Date.now() - msg.ts) }))
+              return
+            }
+            if (msg.type === "countdown") {
+              arenaSoundManager.play("countdown")
+              if (roomRef.current) {
+                roomRef.current.status = "countdown"
+                roomRef.current.countdownSeconds = msg.seconds
+                setRoom({ ...roomRef.current })
+              }
+              return
+            }
+            if (msg.type === "match_start" && msg.room) {
+              roomRef.current = msg.room
+              setRoom(msg.room)
+              arenaSoundManager.play("round_start")
+              arenaSoundManager.startMusic()
+              return
+            }
+            if (msg.type === "sfx") {
+              arenaSoundManager.play(msg.key, {
+                characterId: msg.characterId,
+                pan: typeof msg.x === "number" ? computeStereoPan(msg.x, typeof msg.z === "number" ? msg.z : 0) : 0,
+              })
+              return
+            }
+            if (msg.type === "attack_fx" && msg.payload) {
+              const p = msg.payload
+              sceneCtrlRef.current?.spawnAttackFx(p.x, p.y, p.z, p.rotY, p.attackType, p.characterId)
+              if (p.attackerId !== localPlayerIdRef.current) {
+                arenaSoundManager.play(p.attackType, {
+                  characterId: p.characterId,
+                  pan: computeStereoPan(p.x, p.z),
+                })
+              }
+              return
+            }
+            if (msg.type === "hit" && msg.payload) {
+              const h = msg.payload
+              sceneCtrlRef.current?.spawnHitSparks(h.x, h.y, h.z, h.blocked)
+              sceneCtrlRef.current?.triggerHitFlash(h.targetId)
+              pushFloatingPopup(h.x, h.y, h.z, h.damage, h.blocked, h.attackType === "special")
+              arenaSoundManager.play(h.blocked ? "block" : "hit", {
+                characterId: h.targetCharacterId,
+                pan: computeStereoPan(h.x, h.z),
+              })
+              if (h.attackerId === localPlayerIdRef.current && !h.blocked) {
+                registerLocalHitCombo()
+              }
+              setDamageEvents((prev) => [...prev.slice(-5), h as DamageEvent])
+              return
+            }
+            if (msg.type === "elimination" && msg.payload) {
+              const e = msg.payload
+              arenaSoundManager.play("elimination")
+              setKillFeed((prev) => [
+                ...prev.slice(-4),
+                { id: `kf_${e.timestamp}_${Math.random()}`, text: `${e.attackerName} eliminated ${e.targetName}`, timestamp: e.timestamp },
+              ])
+              return
+            }
+            if (msg.type === "match_end" && msg.payload) {
+              if (msg.room) {
+                roomRef.current = msg.room
+                setRoom(msg.room)
+              }
+              arenaSoundManager.stopMusic()
+              arenaSoundManager.play("victory")
+              setMatchResult(msg.payload as MatchResultSummary)
+              persistOfflineMatchSummary(msg.payload as MatchResultSummary)
+              return
+            }
+            if (msg.type === "state_tick" && msg.room) {
+              const nextRoom = msg.room as Arena3DRoomSnapshot
+              // Keep local player predicted coordinates smooth while reconciling large drifts
+              const myPid = localPlayerIdRef.current
+              const prevMe = roomRef.current?.players.find((p) => p.playerId === myPid)
+              const serverMe = nextRoom.players.find((p) => p.playerId === myPid)
+              if (serverMe && nextRoom.status === "active") {
+                const drift = Math.hypot(serverMe.x - localPhysRef.current.x, serverMe.z - localPhysRef.current.z)
+                if (drift > 1.65) {
+                  localPhysRef.current.x = serverMe.x
+                  localPhysRef.current.z = serverMe.z
+                } else {
+                  localPhysRef.current.x += (serverMe.x - localPhysRef.current.x) * 0.25
+                  localPhysRef.current.z += (serverMe.z - localPhysRef.current.z) * 0.25
+                }
+                localPhysRef.current.y += (serverMe.y - localPhysRef.current.y) * 0.35
+                serverMe.x = localPhysRef.current.x
+                serverMe.y = localPhysRef.current.y
+                serverMe.z = localPhysRef.current.z
+                serverMe.rotY = localPhysRef.current.rotY
+                const nowMs = Date.now()
+                if (prevMe && prevMe.actionUntil > nowMs && (serverMe.action === "idle" || serverMe.action === "walk" || serverMe.action === "run")) {
+                  serverMe.action = prevMe.action
+                  serverMe.actionUntil = prevMe.actionUntil
+                }
+              }
+              roomRef.current = nextRoom
+            }
+          } catch {}
+        }
+
+        ws.onclose = () => {
+          if (pingTimer) clearInterval(pingTimer)
+          pythonActiveRef.current = false
+          setEngineStatus((prev) => ({ ...prev, mode: "local", pingMs: null }))
+        }
+        ws.onerror = () => {
+          if (pingTimer) clearInterval(pingTimer)
+          pythonActiveRef.current = false
+        }
+      } catch {}
+    }
+
+    connectPythonEngine()
+  }, [botCount, characterId, computeStereoPan, persistOfflineMatchSummary, pushFloatingPopup, registerLocalHitCombo, roomRules, user.avatar, user.id, user.name])
 
   // Load registered students for Invite Notifications
   useEffect(() => {
@@ -343,6 +587,10 @@ export function Arena3DGameView({
     if (isOffline) {
       initOfflineRoom()
       return () => {
+        pythonAttemptRef.current += 1
+        pythonActiveRef.current = false
+        pythonWsRef.current?.close()
+        pythonWsRef.current = null
         arenaSoundManager.stopMusic()
       }
     }
@@ -443,15 +691,29 @@ export function Arena3DGameView({
             setRoom((prev) => (prev ? { ...prev, status: "countdown", countdownSeconds: payload.seconds } : prev))
           } else if (eventType === "match_start") {
             applyRoomSnapshot(payload as Arena3DRoomSnapshot)
+            arenaSoundManager.play("round_start")
             arenaSoundManager.startMusic()
           } else if (eventType === "attack_fx") {
-            sceneCtrlRef.current?.spawnAttackFx(payload.x, payload.y, payload.z, payload.rotY, payload.type)
+            const attacker = roomRef.current?.players.find((p) => p.playerId === payload.attackerId)
+            sceneCtrlRef.current?.spawnAttackFx(payload.x, payload.y, payload.z, payload.rotY, payload.type, attacker?.characterId)
             if (payload.attackerId !== localPlayerIdRef.current) {
-              arenaSoundManager.play(payload.type)
+              arenaSoundManager.play(payload.type, {
+                characterId: attacker?.characterId,
+                pan: computeStereoPan(payload.x, payload.z),
+              })
             }
           } else if (eventType === "hit") {
+            const target = roomRef.current?.players.find((p) => p.playerId === payload.targetId)
             sceneCtrlRef.current?.spawnHitSparks(payload.x, payload.y, payload.z, payload.blocked)
-            arenaSoundManager.play(payload.blocked ? "block" : "hit")
+            sceneCtrlRef.current?.triggerHitFlash(payload.targetId)
+            pushFloatingPopup(payload.x, payload.y, payload.z, payload.damage, payload.blocked, payload.attackType === "special")
+            arenaSoundManager.play(payload.blocked ? "block" : "hit", {
+              characterId: target?.characterId,
+              pan: computeStereoPan(payload.x, payload.z),
+            })
+            if (payload.attackerId === localPlayerIdRef.current && !payload.blocked) {
+              registerLocalHitCombo()
+            }
             setDamageEvents((prev) => [...prev.slice(-5), payload as DamageEvent])
           } else if (eventType === "elimination") {
             arenaSoundManager.play("elimination")
@@ -625,17 +887,23 @@ export function Arena3DGameView({
       dragging = false
     }
     const onContextMenu = (e: MouseEvent) => e.preventDefault()
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      ctrl?.adjustCameraZoom(e.deltaY * 0.008)
+    }
 
     dom.addEventListener("pointerdown", onPointerDown)
     window.addEventListener("pointermove", onPointerMove)
     window.addEventListener("pointerup", onPointerUp)
     dom.addEventListener("contextmenu", onContextMenu)
+    dom.addEventListener("wheel", onWheel, { passive: false })
 
     return () => {
       dom.removeEventListener("pointerdown", onPointerDown)
       window.removeEventListener("pointermove", onPointerMove)
       window.removeEventListener("pointerup", onPointerUp)
       dom.removeEventListener("contextmenu", onContextMenu)
+      dom.removeEventListener("wheel", onWheel)
       ctrl?.dispose()
       sceneCtrlRef.current = null
     }
@@ -665,75 +933,6 @@ export function Arena3DGameView({
       return data
     } catch {
       return null
-    }
-  }, [])
-
-  const applyOfflineAttack = useCallback((currentRoom: Arena3DRoomSnapshot, attacker: FighterState, type: AttackType) => {
-    const spec = ARENA_3D_RULES.ATTACKS[type]
-    const now = Date.now()
-    for (const target of currentRoom.players) {
-      if (target.playerId === attacker.playerId) continue
-      if (currentRoom.rules?.teamMode === "team" && !currentRoom.rules?.friendlyFire && target.team === attacker.team) continue
-      if (!isTargetInAttackRange(attacker, target, type)) continue
-
-      const blocked = Boolean(target.isBlocking)
-      const dmg = computeDamage(spec.damage, blocked)
-      target.hp = clampHp(target.hp - dmg, target.maxHp)
-      attacker.damageDealt += dmg
-      if (spec.energyGainOnHit > 0) {
-        attacker.energy = clampEnergy(attacker.energy + spec.energyGainOnHit)
-      }
-
-      sceneCtrlRef.current?.spawnHitSparks(target.x, target.y + 1.2, target.z, blocked)
-      arenaSoundManager.play(blocked ? "block" : "hit")
-
-      const eliminatedNow = target.hp <= 0
-      setDamageEvents((prev) => [
-        ...prev.slice(-5),
-        {
-          id: `hit_${now}_${Math.random()}`,
-          attackerId: attacker.playerId,
-          attackerName: attacker.name,
-          targetId: target.playerId,
-          targetName: target.name,
-          attackType: type,
-          damage: dmg,
-          blocked,
-          x: target.x,
-          y: target.y + 1.2,
-          z: target.z,
-          eliminated: eliminatedNow,
-          timestamp: now,
-        },
-      ])
-
-      if (eliminatedNow) {
-        target.hp = 0
-        target.eliminated = true
-        target.status = "eliminated"
-        target.isBlocking = false
-        target.action = "defeat"
-        target.actionUntil = now + 60000
-        target.eliminatedAt = now
-        attacker.kills += 1
-        arenaSoundManager.play("elimination")
-        setKillFeed((prev) => [
-          ...prev.slice(-4),
-          { id: `kf_${now}_${Math.random()}`, text: `${attacker.name} eliminated ${target.name}`, timestamp: now },
-        ])
-      } else {
-        target.action = blocked ? "block" : "hit"
-        target.actionUntil = now + 220
-      }
-    }
-
-    if (currentRoom.rules?.teamMode === "team") {
-      const aliveAlpha = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0 && p.team === "alpha").length
-      const aliveBeta = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0 && p.team === "beta").length
-      if (aliveAlpha === 0 || aliveBeta === 0) finishOfflineMatch(currentRoom)
-    } else {
-      const alive = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0)
-      if (alive.length <= 1) finishOfflineMatch(currentRoom)
     }
   }, [])
 
@@ -806,6 +1005,83 @@ export function Arena3DGameView({
     [persistOfflineMatchSummary]
   )
 
+  const applyOfflineAttack = useCallback((currentRoom: Arena3DRoomSnapshot, attacker: FighterState, type: AttackType) => {
+    const spec = ARENA_3D_RULES.ATTACKS[type]
+    const now = Date.now()
+    for (const target of currentRoom.players) {
+      if (target.playerId === attacker.playerId) continue
+      if (currentRoom.rules?.teamMode === "team" && !currentRoom.rules?.friendlyFire && target.team === attacker.team) continue
+      if (!isTargetInAttackRange(attacker, target, type)) continue
+
+      const blocked = Boolean(target.isBlocking)
+      const dmg = computeDamage(spec.damage, blocked)
+      target.hp = clampHp(target.hp - dmg, target.maxHp)
+      attacker.damageDealt += dmg
+      if (spec.energyGainOnHit > 0) {
+        attacker.energy = clampEnergy(attacker.energy + spec.energyGainOnHit)
+      }
+
+      sceneCtrlRef.current?.spawnHitSparks(target.x, target.y + 1.2, target.z, blocked)
+      sceneCtrlRef.current?.triggerHitFlash(target.playerId)
+      pushFloatingPopup(target.x, target.y + 1.2, target.z, dmg, blocked, type === "special")
+      arenaSoundManager.play(blocked ? "block" : "hit", {
+        characterId: target.characterId,
+        pan: computeStereoPan(target.x, target.z),
+      })
+      if (attacker.playerId === localPlayerIdRef.current && !blocked) {
+        registerLocalHitCombo()
+      }
+
+      const eliminatedNow = target.hp <= 0
+      setDamageEvents((prev) => [
+        ...prev.slice(-5),
+        {
+          id: `hit_${now}_${Math.random()}`,
+          attackerId: attacker.playerId,
+          attackerName: attacker.name,
+          targetId: target.playerId,
+          targetName: target.name,
+          attackType: type,
+          damage: dmg,
+          blocked,
+          x: target.x,
+          y: target.y + 1.2,
+          z: target.z,
+          eliminated: eliminatedNow,
+          timestamp: now,
+        },
+      ])
+
+      if (eliminatedNow) {
+        target.hp = 0
+        target.eliminated = true
+        target.status = "eliminated"
+        target.isBlocking = false
+        target.action = "defeat"
+        target.actionUntil = now + 60000
+        target.eliminatedAt = now
+        attacker.kills += 1
+        arenaSoundManager.play("elimination")
+        setKillFeed((prev) => [
+          ...prev.slice(-4),
+          { id: `kf_${now}_${Math.random()}`, text: `${attacker.name} eliminated ${target.name}`, timestamp: now },
+        ])
+      } else {
+        target.action = blocked ? "block" : "hit"
+        target.actionUntil = now + 220
+      }
+    }
+
+    if (currentRoom.rules?.teamMode === "team") {
+      const aliveAlpha = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0 && p.team === "alpha").length
+      const aliveBeta = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0 && p.team === "beta").length
+      if (aliveAlpha === 0 || aliveBeta === 0) finishOfflineMatch(currentRoom)
+    } else {
+      const alive = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0)
+      if (alive.length <= 1) finishOfflineMatch(currentRoom)
+    }
+  }, [computeStereoPan, finishOfflineMatch, pushFloatingPopup, registerLocalHitCombo])
+
   const triggerAttack = useCallback(
     (type: AttackType) => {
       const currentRoom = roomRef.current
@@ -823,13 +1099,60 @@ export function Arena3DGameView({
       localPhysRef.current.lastAttackAt[type] = now
       localPhysRef.current.attackSeq += 1
       localPhysRef.current.isBlocking = false
+
+      // Auto-face nearest enemy within attack assist range if enabled
+      if (autoAimRef.current && type !== "special") {
+        let bestTarget: FighterState | null = null
+        let bestDist = 4.6
+        for (const opp of currentRoom.players) {
+          if (opp.playerId === myId || opp.eliminated || opp.hp <= 0) continue
+          if (currentRoom.rules?.teamMode === "team" && !currentRoom.rules?.friendlyFire && opp.team === me.team) continue
+          const d = Math.hypot(opp.x - localPhysRef.current.x, opp.z - localPhysRef.current.z)
+          if (d < bestDist) {
+            bestDist = d
+            bestTarget = opp
+          }
+        }
+        if (bestTarget) {
+          localPhysRef.current.rotY = Math.atan2(
+            bestTarget.x - localPhysRef.current.x,
+            bestTarget.z - localPhysRef.current.z
+          )
+          me.rotY = localPhysRef.current.rotY
+        }
+      }
+
       me.action = type
       me.actionUntil = now + spec.animMs
-      arenaSoundManager.play(type)
+      arenaSoundManager.play(type, { characterId: me.characterId })
 
-      if (isOffline) {
+      if (isOffline && pythonActiveRef.current && pythonWsRef.current?.readyState === WebSocket.OPEN) {
+        sceneCtrlRef.current?.spawnAttackFx(
+          localPhysRef.current.x,
+          localPhysRef.current.y,
+          localPhysRef.current.z,
+          localPhysRef.current.rotY,
+          type,
+          me.characterId
+        )
+        pythonWsRef.current.send(
+          JSON.stringify({
+            type: "action",
+            action: type,
+            rotY: localPhysRef.current.rotY,
+            seq: localPhysRef.current.attackSeq,
+          })
+        )
+      } else if (isOffline) {
         me.energy = clampEnergy(me.energy - energyCost)
-        sceneCtrlRef.current?.spawnAttackFx(localPhysRef.current.x, localPhysRef.current.y, localPhysRef.current.z, localPhysRef.current.rotY, type)
+        sceneCtrlRef.current?.spawnAttackFx(
+          localPhysRef.current.x,
+          localPhysRef.current.y,
+          localPhysRef.current.z,
+          localPhysRef.current.rotY,
+          type,
+          me.characterId
+        )
         applyOfflineAttack(currentRoom, me, type)
       } else {
         postRoomAction("attack", { type, seq: localPhysRef.current.attackSeq })
@@ -850,9 +1173,12 @@ export function Arena3DGameView({
     if (!me || me.eliminated || me.hp <= 0) return
     if (localPhysRef.current.y <= 0.05) {
       localPhysRef.current.vy = ARENA_3D_RULES.JUMP_VELOCITY
-      arenaSoundManager.play("jump")
+      arenaSoundManager.play("jump", { characterId: me.characterId })
+      if (isOffline && pythonActiveRef.current && pythonWsRef.current?.readyState === WebSocket.OPEN) {
+        pythonWsRef.current.send(JSON.stringify({ type: "action", action: "jump" }))
+      }
     }
-  }, [])
+  }, [isOffline])
 
   const triggerDodge = useCallback(() => {
     const currentRoom = roomRef.current
@@ -869,8 +1195,12 @@ export function Arena3DGameView({
     localPhysRef.current.dodgeDirZ = Math.cos(localPhysRef.current.rotY)
     me.action = "dodge"
     me.actionUntil = now + ARENA_3D_RULES.DODGE_DURATION_MS
-    arenaSoundManager.play("dodge")
-    if (!isOffline) postRoomAction("dodge")
+    arenaSoundManager.play("dodge", { characterId: me.characterId })
+    if (isOffline && pythonActiveRef.current && pythonWsRef.current?.readyState === WebSocket.OPEN) {
+      pythonWsRef.current.send(JSON.stringify({ type: "action", action: "dodge", rotY: localPhysRef.current.rotY }))
+    } else if (!isOffline) {
+      postRoomAction("dodge")
+    }
   }, [isOffline, postRoomAction])
 
   // Flexible Keyboard & Mouse inputs (with blur/visibility stuck-key cleanup)
@@ -897,7 +1227,8 @@ export function Arena3DGameView({
         if (e.repeat) return
 
         if (e.code === keyBindings.block) {
-          arenaSoundManager.play("block")
+          const me = roomRef.current?.players.find((p) => p.playerId === localPlayerIdRef.current)
+          arenaSoundManager.play("block", { characterId: me?.characterId })
         } else if (e.code === keyBindings.jump) {
           e.preventDefault()
           triggerJump()
@@ -940,21 +1271,34 @@ export function Arena3DGameView({
     let raf = 0
     let lastTime = performance.now()
     let lastNetEmit = 0
+    let lastPyEmit = 0
+    let lastHudSync = 0
     let lastSecTick = Date.now()
+    let fpsFrames = 0
+    let fpsLastAt = performance.now()
+    let currentFps = 60
 
     const loop = (nowPerf: number) => {
       raf = requestAnimationFrame(loop)
       try {
         const dt = Math.min(0.05, Math.max(0.001, (nowPerf - lastTime) / 1000))
         lastTime = nowPerf
+        fpsFrames += 1
+        if (nowPerf - fpsLastAt >= 1000) {
+          currentFps = Math.round((fpsFrames * 1000) / Math.max(1, nowPerf - fpsLastAt))
+          fpsFrames = 0
+          fpsLastAt = nowPerf
+          setEngineStatus((prev) => (prev.fps === currentFps ? prev : { ...prev, fps: currentFps }))
+        }
 
         const currentRoom = roomRef.current
         const ctrl = sceneCtrlRef.current
         if (!currentRoom || !ctrl) return
 
         const nowMs = Date.now()
+        const pyControlled = isOffline && pythonActiveRef.current
 
-      if (isOffline && !isPausedRef.current) {
+      if (isOffline && !pyControlled && !isPausedRef.current) {
         if (currentRoom.status === "countdown") {
           if (nowMs - lastSecTick >= 1000) {
             lastSecTick = nowMs
@@ -962,6 +1306,7 @@ export function Arena3DGameView({
             if (currentRoom.countdownSeconds <= 0) {
               currentRoom.status = "active"
               offlineStartTimeRef.current = nowMs
+              arenaSoundManager.play("round_start")
               arenaSoundManager.startMusic()
             } else {
               arenaSoundManager.play("countdown")
@@ -980,6 +1325,9 @@ export function Arena3DGameView({
 
       const myId = localPlayerIdRef.current
       const me = myId ? currentRoom.players.find((p) => p.playerId === myId) : undefined
+      let lockedTarget: FighterState | null = null
+      let lockedDist = Infinity
+
       if (me && !me.eliminated && currentRoom.status === "active" && !isPausedRef.current) {
         const phys = localPhysRef.current
         const keys = keysDownRef.current
@@ -1019,8 +1367,8 @@ export function Arena3DGameView({
             phys.vz = worldZ * speed
             phys.rotY = Math.atan2(worldX, worldZ)
           } else {
-            phys.vx = 0
-            phys.vz = 0
+            phys.vx *= Math.pow(0.001, dt)
+            phys.vz *= Math.pow(0.001, dt)
           }
         }
 
@@ -1047,15 +1395,30 @@ export function Arena3DGameView({
         if (nowMs > me.actionUntil) {
           if (me.isBlocking) me.action = "block"
           else if (me.y > 0.12) me.action = "jump"
-          else if (Math.hypot(phys.vx, phys.vz) > 0.4) {
+          else if (Math.hypot(phys.vx, phys.vz) > 0.45) {
             me.action = isSprinting ? "run" : "walk"
-            arenaSoundManager.playStep(isSprinting)
+            arenaSoundManager.playStep(isSprinting, me.characterId)
           } else me.action = "idle"
         }
 
-        if (isOffline) {
+        // Stream player input vector to Python 30Hz engine over WebSocket
+        if (pyControlled && pythonWsRef.current?.readyState === WebSocket.OPEN && nowPerf - lastPyEmit > 32) {
+          lastPyEmit = nowPerf
+          inputSeqRef.current += 1
+          pythonWsRef.current.send(
+            JSON.stringify({
+              type: "input",
+              ix: inputX,
+              iz: inputZ,
+              yaw: ctrl.getCameraYaw(),
+              sprint: isSprinting,
+              block: isBlocking,
+              seq: inputSeqRef.current,
+            })
+          )
+        } else if (isOffline && !pyControlled) {
           me.energy = clampEnergy(me.energy + ARENA_3D_RULES.ENERGY_REGEN_PER_SEC * dt)
-        } else if (nowPerf - lastNetEmit > 85) {
+        } else if (!isOffline && nowPerf - lastNetEmit > 85) {
           lastNetEmit = nowPerf
           postRoomAction("move", {
             x: phys.x,
@@ -1067,9 +1430,20 @@ export function Arena3DGameView({
             action: me.action,
           })
         }
+
+        // Closest opponent for Target Lock indicator
+        for (const opp of currentRoom.players) {
+          if (opp.playerId === myId || opp.eliminated || opp.hp <= 0) continue
+          if (currentRoom.rules?.teamMode === "team" && !currentRoom.rules?.friendlyFire && opp.team === me.team) continue
+          const d = Math.hypot(opp.x - phys.x, opp.z - phys.z)
+          if (d < lockedDist) {
+            lockedDist = d
+            lockedTarget = opp
+          }
+        }
       }
 
-      if (isOffline && currentRoom.status === "active" && !isPausedRef.current) {
+      if (isOffline && !pyControlled && currentRoom.status === "active" && !isPausedRef.current) {
         const aliveFighters = currentRoom.players.filter((p) => !p.eliminated && p.hp > 0)
         for (const bot of currentRoom.players) {
           if (!bot.isBot || bot.eliminated || bot.hp <= 0) continue
@@ -1125,22 +1499,22 @@ export function Arena3DGameView({
                 bot.energy = clampEnergy(bot.energy - spCost)
                 bot.action = "special"
                 bot.actionUntil = nowMs + 520
-                ctrl.spawnAttackFx(bot.x, bot.y, bot.z, bot.rotY, "special")
-                arenaSoundManager.play("special")
+                ctrl.spawnAttackFx(bot.x, bot.y, bot.z, bot.rotY, "special", bot.characterId)
+                arenaSoundManager.play("special", { characterId: bot.characterId, pan: computeStereoPan(bot.x, bot.z) })
                 applyOfflineAttack(currentRoom, bot, "special")
               } else if (nowMs - meta.lastAttackAt.kick >= 950 && Math.random() < 0.45) {
                 meta.lastAttackAt.kick = nowMs
                 bot.action = "kick"
                 bot.actionUntil = nowMs + 360
-                ctrl.spawnAttackFx(bot.x, bot.y, bot.z, bot.rotY, "kick")
-                arenaSoundManager.play("kick")
+                ctrl.spawnAttackFx(bot.x, bot.y, bot.z, bot.rotY, "kick", bot.characterId)
+                arenaSoundManager.play("kick", { characterId: bot.characterId, pan: computeStereoPan(bot.x, bot.z) })
                 applyOfflineAttack(currentRoom, bot, "kick")
               } else if (nowMs - meta.lastAttackAt.punch >= 550) {
                 meta.lastAttackAt.punch = nowMs
                 bot.action = "punch"
                 bot.actionUntil = nowMs + 260
-                ctrl.spawnAttackFx(bot.x, bot.y, bot.z, bot.rotY, "punch")
-                arenaSoundManager.play("punch")
+                ctrl.spawnAttackFx(bot.x, bot.y, bot.z, bot.rotY, "punch", bot.characterId)
+                arenaSoundManager.play("punch", { characterId: bot.characterId, pan: computeStereoPan(bot.x, bot.z) })
                 applyOfflineAttack(currentRoom, bot, "punch")
               }
             } else if (nowMs > bot.actionUntil) {
@@ -1150,13 +1524,41 @@ export function Arena3DGameView({
         }
       }
 
-      ctrl.syncAndRender(currentRoom.players, myId, dt)
+      ctrl.syncAndRender(currentRoom.players, myId, dt, lockedTarget?.playerId || null)
+
+      // Throttle React HUD sync (~12Hz) so Three.js loop stays locked at 60+ fps
+      if (nowPerf - lastHudSync > 80) {
+        lastHudSync = nowPerf
+        if (pyControlled) {
+          setRoom({ ...currentRoom })
+        }
+        if (lockedTarget) {
+          setTargetInfo({
+            name: lockedTarget.name,
+            dist: lockedDist,
+            inRange: lockedDist <= ARENA_3D_RULES.ATTACKS.kick.range,
+          })
+        } else {
+          setTargetInfo(null)
+        }
+        if (comboRef.current.count > 0 && nowMs - comboRef.current.lastHitAt > 2400) {
+          comboRef.current.count = 0
+          setComboCount(0)
+        }
+        const phys = localPhysRef.current
+        setCooldowns({
+          punch: Math.max(0, 1 - (nowMs - phys.lastAttackAt.punch) / ARENA_3D_RULES.ATTACKS.punch.cooldownMs),
+          kick: Math.max(0, 1 - (nowMs - phys.lastAttackAt.kick) / ARENA_3D_RULES.ATTACKS.kick.cooldownMs),
+          special: Math.max(0, 1 - (nowMs - phys.lastAttackAt.special) / ARENA_3D_RULES.ATTACKS.special.cooldownMs),
+          dodge: Math.max(0, 1 - (nowMs - phys.lastDodgeAt) / ARENA_3D_RULES.DODGE_COOLDOWN_MS),
+        })
+      }
       } catch {}
     }
 
     raf = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(raf)
-  }, [applyOfflineAttack, finishOfflineMatch, isOffline, keyBindings, postRoomAction])
+  }, [applyOfflineAttack, computeStereoPan, finishOfflineMatch, isOffline, keyBindings, postRoomAction])
 
   const sendInvite = async (opts: { recipientIds?: string[]; broadcastAll?: boolean }) => {
     const res = await postRoomAction("invite", {
@@ -1590,7 +1992,13 @@ export function Arena3DGameView({
             localPlayerId={localPlayerId}
             isSpectator={isSpectator}
             damageEvents={damageEvents}
+            floatingPopups={floatingPopups}
             killFeed={killFeed}
+            comboCount={comboCount}
+            targetInfo={targetInfo}
+            engineStatus={engineStatus}
+            autoAim={autoAim}
+            onToggleAutoAim={() => setAutoAim((v) => !v)}
             isPaused={isPaused}
             isMuted={isMuted}
             isFullscreen={isFullscreen}
@@ -1618,11 +2026,13 @@ export function Arena3DGameView({
               onDodge={triggerDodge}
               onBlockChange={(blocking) => {
                 localPhysRef.current.isBlocking = blocking
-                if (blocking) arenaSoundManager.play("block")
+                if (blocking) arenaSoundManager.play("block", { characterId: me?.characterId })
               }}
               onResetCamera={() => sceneCtrlRef.current?.resetCamera()}
               energy={me?.energy ?? 0}
+              specialCost={room.rules?.specialEnergyCost ?? 40}
               isBlocking={Boolean(me?.isBlocking)}
+              cooldowns={cooldowns}
               isLandscapeCompact={isLandscapeCompact}
               disabled={room.status !== "active"}
             />

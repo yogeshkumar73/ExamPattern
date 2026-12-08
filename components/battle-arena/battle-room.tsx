@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useEffect, useRef, useCallback } from "react"
+import dynamic from "next/dynamic"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import { Badge } from "@/components/ui/badge"
@@ -9,9 +10,22 @@ import {
   Calculator, BookOpen, TrendingUp, Shuffle, Zap, Trophy, AlertTriangle,
   Palette
 } from "lucide-react"
-import Editor from "@monaco-editor/react"
-import { ColorBallArena } from "./color-ball-arena"
-import { DuelVoiceChat } from "./duel-voice-chat"
+const Editor = dynamic(() => import("@monaco-editor/react"), {
+  ssr: false,
+  loading: () => (
+    <div className="h-[340px] flex items-center justify-center bg-black/50 text-white/50 text-xs rounded-xl">
+      Loading code editor...
+    </div>
+  ),
+})
+const ColorBallArena = dynamic(
+  () => import("./color-ball-arena").then((m) => m.ColorBallArena),
+  { ssr: false }
+)
+const DuelVoiceChat = dynamic(
+  () => import("./duel-voice-chat").then((m) => m.DuelVoiceChat),
+  { ssr: false }
+)
 
 interface Question {
   _id: string
@@ -29,6 +43,8 @@ interface Question {
   hint?: string
   tags?: string[]
   topic?: string
+  targetHex?: string
+  isVisualMatch?: boolean
 }
 
 interface BattleRoomProps {
@@ -106,6 +122,7 @@ export function BattleRoom({ config, user, onBattleEnd }: BattleRoomProps) {
   const [opponentProgress, setOpponentProgress] = useState(0)
   const [teammateScore, setTeammateScore] = useState(0)
   const [colorGameView, setColorGameView] = useState<'ball' | 'grid'>('ball')
+  const [lastScoreDelta, setLastScoreDelta] = useState<{ delta: number; correct: boolean } | null>(null)
 
   // Duel real-time synchronization state
   const [opponentLiveScore, setOpponentLiveScore] = useState<number>(0)
@@ -376,9 +393,17 @@ export function BattleRoom({ config, user, onBattleEnd }: BattleRoomProps) {
     } catch(e) {}
 
     if (correct) {
-      const xpGain = Math.floor((q?.xpReward || 50) * (questionTimeLeft / (q?.timeLimit || 60)))
+      const xpGain =
+        config.mode === 'color'
+          ? Math.max(25, Math.floor((q?.xpReward || 50) * Math.max(0.25, questionTimeLeft / (q?.timeLimit || 60))))
+          : Math.floor((q?.xpReward || 50) * (questionTimeLeft / (q?.timeLimit || 60)))
       setPlayerScore(prev => prev + xpGain)
       setPlayerCorrect(prev => prev + 1)
+      setLastScoreDelta({ delta: xpGain, correct: true })
+    } else if (config.mode === 'color') {
+      const penalty = Math.max(15, Math.round((q?.xpReward || 50) * 0.4))
+      setPlayerScore(prev => prev - penalty)
+      setLastScoreDelta({ delta: -penalty, correct: false })
     }
 
     // Report answer to game engine for live Grafana accuracy tracking
@@ -496,13 +521,14 @@ export function BattleRoom({ config, user, onBattleEnd }: BattleRoomProps) {
       setOpponentLiveCorrect(0)
       setOpponentStatus('playing')
       setFinalResult(null)
+      setLastScoreDelta(null)
       setPhase('playing')
     } catch (_) {}
     setRematchLoading(false)
   }
 
   const formatTime = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toString().padStart(2, '0')}`
-  const playerProgress = Math.min(100, Math.round((playerScore / Math.max(1, playerScore + opponentScore + 1)) * 100))
+  const playerProgress = Math.max(0, Math.min(100, Math.round((Math.max(0, playerScore) / Math.max(1, Math.max(0, playerScore) + opponentScore + 1)) * 100)))
   const q = questions[currentQ]
 
   // ---- COUNTDOWN SCREEN ----
@@ -957,12 +983,12 @@ export function BattleRoom({ config, user, onBattleEnd }: BattleRoomProps) {
 
             {/* Color Battle View Toggle */}
             {!isCodingMode && isColorMode && (
-              <div className="flex items-center justify-between pb-1 border-b border-white/5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-white/5">
                 <span className="text-xs font-bold text-rose-300 flex items-center gap-1.5">
                   <Palette className="w-4 h-4 text-rose-400" />
-                  {colorGameView === 'ball' ? '🎯 Interactive Hit-the-Ball Arena' : '📋 Option List View'}
+                  {colorGameView === 'ball' ? '🎯 Color Match Ball Arena' : '📋 Option List View'}
                 </span>
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => setColorGameView('ball')}
@@ -998,6 +1024,11 @@ export function BattleRoom({ config, user, onBattleEnd }: BattleRoomProps) {
                 disabled={showResult}
                 difficulty={config.difficulty}
                 questionTitle={q.title}
+                isVisualMatch={q.isVisualMatch}
+                targetHex={q.targetHex}
+                currentScore={playerScore}
+                penaltyAmount={Math.max(15, Math.round((q.xpReward || 50) * 0.4))}
+                lastScoreDelta={lastScoreDelta}
               />
             )}
 
@@ -1057,12 +1088,16 @@ export function BattleRoom({ config, user, onBattleEnd }: BattleRoomProps) {
             {/* Answer feedback & mathematical explanation */}
             {showResult && (
               <div className="space-y-2">
-                <div className={`flex items-center gap-2 p-3 rounded-xl font-bold text-sm ${isCorrect ? 'bg-green-500/10 text-green-400' : 'bg-red-500/10 text-red-400'}`}>
+                <div className={`flex flex-wrap items-center gap-2 p-3 rounded-xl font-bold text-sm ${isCorrect ? 'bg-green-500/10 text-green-400' : 'bg-red-500/10 text-red-400'}`}>
                   {isCorrect
-                    ? <><CheckCircle className="w-4 h-4" /> Correct! +{Math.floor(q.xpReward * (questionTimeLeft / q.timeLimit))} XP</>
-                    : selectedAnswer
-                      ? <><XCircle className="w-4 h-4" /> Wrong! Correct: {q.correctAnswer}</>
-                      : <><AlertTriangle className="w-4 h-4" /> Time&apos;s up! Correct: {q.correctAnswer}</>
+                    ? <><CheckCircle className="w-4 h-4 flex-shrink-0" /> Correct! +{lastScoreDelta?.delta ?? Math.floor(q.xpReward * (questionTimeLeft / q.timeLimit))} pts</>
+                    : isColorMode
+                      ? selectedAnswer
+                        ? <><XCircle className="w-4 h-4 flex-shrink-0" /> Wrong Color! {lastScoreDelta?.delta ?? -20} pts deducted (Correct: {q.correctAnswer})</>
+                        : <><AlertTriangle className="w-4 h-4 flex-shrink-0" /> Time&apos;s up! {lastScoreDelta?.delta ?? -20} pts deducted (Correct: {q.correctAnswer})</>
+                      : selectedAnswer
+                        ? <><XCircle className="w-4 h-4 flex-shrink-0" /> Wrong! Correct: {q.correctAnswer}</>
+                        : <><AlertTriangle className="w-4 h-4 flex-shrink-0" /> Time&apos;s up! Correct: {q.correctAnswer}</>
                   }
                 </div>
                 {q.explanation && (

@@ -1,7 +1,7 @@
 "use client"
 
 import React, { useEffect, useRef, useState, useCallback } from "react"
-import { Sparkles, Zap, Crosshair, Award, Volume2, Flame, Eye } from "lucide-react"
+import { Crosshair, Flame, Eye, Sparkles, ShieldAlert, CheckCircle2 } from "lucide-react"
 
 interface ColorBall {
   id: number
@@ -37,24 +37,36 @@ interface ColorBallArenaProps {
   disabled?: boolean
   difficulty?: string
   questionTitle?: string
+  isVisualMatch?: boolean
+  targetHex?: string
+  currentScore?: number
+  penaltyAmount?: number
+  lastScoreDelta?: { delta: number; correct: boolean } | null
 }
 
 // Comprehensive color resolver mapping color names, RGB & Hex codes
 const COLOR_MAP: Record<string, string> = {
   red: "#EF4444",
+  "crimson red": "#EF4444",
   "pure red": "#FF0000",
   green: "#22C55E",
+  "emerald green": "#22C55E",
   "pure green": "#00FF00",
   blue: "#3B82F6",
+  "electric blue": "#3B82F6",
   "pure blue": "#0000FF",
   yellow: "#EAB308",
   "pure yellow": "#FFFF00",
   orange: "#F97316",
+  "blaze orange": "#F97316",
   purple: "#A855F7",
   violet: "#8B5CF6",
+  "neon violet": "#8B5CF6",
   cyan: "#06B6D4",
+  "cyber cyan": "#06B6D4",
   "pure cyan": "#00FFFF",
   magenta: "#EC4899",
+  "hot magenta": "#EC4899",
   "pure magenta": "#FF00FF",
   white: "#F8FAFC",
   "pure white": "#FFFFFF",
@@ -66,35 +78,56 @@ const COLOR_MAP: Record<string, string> = {
   maroon: "#881337",
   navy: "#1E3A8A",
   teal: "#0D9488",
+  "teal wave": "#14B8A6",
   olive: "#65A30D",
   coral: "#FB7185",
+  "rose coral": "#F43F5E",
   emerald: "#10B981",
   cobalt: "#2563EB",
   azure: "#38BDF8",
   crimson: "#BE123C",
   amber: "#F59E0B",
+  "solar amber": "#F59E0B",
   gold: "#FACC15",
   lime: "#84CC16",
+  "lime pulse": "#84CC16",
   tangerine: "#FB923C",
   brown: "#78350F",
   rust: "#9A3412",
   turquoise: "#14B8A6",
   indigo: "#6366F1",
+  "royal indigo": "#6366F1",
   scarlet: "#DC2626",
   peach: "#FDBA74",
   ochre: "#D97706",
 }
 
+const FALLBACK_WHEEL = [
+  "#EF4444", // Red
+  "#3B82F6", // Blue
+  "#22C55E", // Green
+  "#F59E0B", // Amber
+  "#EC4899", // Pink
+  "#8B5CF6", // Purple
+  "#06B6D4", // Cyan
+  "#F97316", // Orange
+]
+
+function hasExplicitColor(text: string): boolean {
+  if (!text) return false
+  if (/#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})\b/.test(text)) return true
+  if (/rgb\s*\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)/i.test(text)) return true
+  const lower = text.toLowerCase()
+  return Object.keys(COLOR_MAP).some((key) => new RegExp(`\\b${key}\\b`, "i").test(lower))
+}
+
 function resolveColor(text: string, index: number): string {
-  // 1. Direct hex match
   const hexMatch = text.match(/#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})\b/)
   if (hexMatch) return hexMatch[0]
 
-  // 2. Direct RGB match
   const rgbMatch = text.match(/rgb\s*\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)/i)
   if (rgbMatch) return rgbMatch[0]
 
-  // 3. Lowercase keyword match
   const lower = text.toLowerCase()
   for (const [key, hex] of Object.entries(COLOR_MAP)) {
     const regex = new RegExp(`\\b${key}\\b`, "i")
@@ -103,28 +136,16 @@ function resolveColor(text: string, index: number): string {
     }
   }
 
-  // 4. Fallback vibrant wheel
-  const fallbackWheel = [
-    "#EF4444", // Red
-    "#3B82F6", // Blue
-    "#22C55E", // Green
-    "#F59E0B", // Amber
-    "#EC4899", // Pink
-    "#8B5CF6", // Purple
-    "#06B6D4", // Cyan
-    "#F97316", // Orange
-  ]
-  return fallbackWheel[index % fallbackWheel.length]
+  return FALLBACK_WHEEL[index % FALLBACK_WHEEL.length]
 }
 
 function getContrastColor(hexColor: string): string {
-  // If dark hex, return white, otherwise black
   if (hexColor.startsWith("#") && hexColor.length === 7) {
     const r = parseInt(hexColor.slice(1, 3), 16)
     const g = parseInt(hexColor.slice(3, 5), 16)
     const b = parseInt(hexColor.slice(5, 7), 16)
     const yiq = (r * 299 + g * 587 + b * 114) / 1000
-    return yiq >= 150 ? "#000000" : "#FFFFFF"
+    return yiq >= 155 ? "#000000" : "#FFFFFF"
   }
   return "#FFFFFF"
 }
@@ -135,7 +156,11 @@ export function ColorBallArena({
   onHitAnswer,
   disabled = false,
   difficulty = "beginner",
-  questionTitle = "Hit the Matching Ball",
+  isVisualMatch = false,
+  targetHex,
+  currentScore = 0,
+  penaltyAmount = 20,
+  lastScoreDelta = null,
 }: ColorBallArenaProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -144,11 +169,14 @@ export function ColorBallArena({
   const ballsRef = useRef<ColorBall[]>([])
   const particlesRef = useRef<Particle[]>([])
   const [hitFeedback, setHitFeedback] = useState<{ text: string; color: string; x: number; y: number } | null>(null)
+  const [wrongFlash, setWrongFlash] = useState(false)
   const [combo, setCombo] = useState(0)
   const [isHoveringBall, setIsHoveringBall] = useState(false)
+  const [canvasHeight, setCanvasHeight] = useState(260)
 
-  // Target Color resolution
-  const targetColor = resolveColor(correctAnswer, 0)
+  const correctIndex = Math.max(0, options.findIndex((o) => o === correctAnswer))
+  const canShowSwatch = Boolean(isVisualMatch || targetHex || hasExplicitColor(correctAnswer))
+  const targetColor = targetHex || resolveColor(correctAnswer, correctIndex)
   const targetContrast = getContrastColor(targetColor)
 
   // Initialize or re-initialize balls when options change
@@ -157,33 +185,34 @@ export function ColorBallArena({
 
     const container = containerRef.current
     const width = container ? container.clientWidth : 600
-    const height = 260
+    const height = width < 480 ? 230 : width < 768 ? 250 : 270
+    setCanvasHeight(height)
 
-    // Velocity scale based on difficulty
     const speedMultiplier =
       difficulty === "grandmaster"
-        ? 2.2
+        ? 2.15
         : difficulty === "master"
-        ? 1.9
+        ? 1.85
         : difficulty === "expert"
-        ? 1.6
+        ? 1.55
         : difficulty === "advanced"
-        ? 1.3
+        ? 1.25
         : difficulty === "intermediate"
-        ? 1.1
+        ? 1.05
         : 0.85
 
-    const baseRadius = width < 480 ? 32 : 38
+    const baseRadius = width < 420 ? 31 : width < 640 ? 35 : 40
 
     const newBalls: ColorBall[] = options.map((opt, i) => {
       const ballColor = resolveColor(opt, i)
-      const angle = (Math.PI * 2 * i) / options.length + Math.random() * 0.5
-      const speed = (1.2 + Math.random() * 0.8) * speedMultiplier
+      const angle = (Math.PI * 2 * i) / options.length + Math.random() * 0.45
+      const speed = (1.1 + Math.random() * 0.7) * speedMultiplier
 
-      // Distribute starting positions nicely
-      const padding = baseRadius + 15
-      const startX = padding + Math.random() * (Math.max(100, width - padding * 2))
-      const startY = padding + Math.random() * (height - padding * 2)
+      const padding = baseRadius + 16
+      const usableW = Math.max(120, width - padding * 2)
+      const colStep = usableW / Math.max(1, options.length)
+      const startX = padding + i * colStep + Math.random() * Math.max(10, colStep * 0.5)
+      const startY = padding + Math.random() * Math.max(40, height - padding * 2)
 
       return {
         id: i,
@@ -191,8 +220,8 @@ export function ColorBallArena({
         label: String.fromCharCode(65 + i),
         color: ballColor,
         textColor: getContrastColor(ballColor),
-        x: startX,
-        y: startY,
+        x: Math.min(width - padding, Math.max(padding, startX)),
+        y: Math.min(height - padding, Math.max(padding, startY)),
         vx: Math.cos(angle) * speed,
         vy: Math.sin(angle) * speed,
         radius: baseRadius,
@@ -205,9 +234,9 @@ export function ColorBallArena({
     ballsRef.current = newBalls
     particlesRef.current = []
     setHitFeedback(null)
+    setWrongFlash(false)
   }, [options, correctAnswer, difficulty])
 
-  // Spawn particle explosion
   const spawnParticles = (x: number, y: number, color: string, count: number = 24) => {
     const newParticles: Particle[] = []
     for (let i = 0; i < count; i++) {
@@ -227,7 +256,6 @@ export function ColorBallArena({
     particlesRef.current.push(...newParticles)
   }
 
-  // Handle hitting a ball
   const handleHitBall = useCallback(
     (ball: ColorBall, clickX: number, clickY: number) => {
       if (disabled || ball.popped) return
@@ -238,7 +266,7 @@ export function ColorBallArena({
         ball.popped = true
         setCombo((prev) => prev + 1)
         setHitFeedback({
-          text: "💥 DIRECT HIT! +MATCH",
+          text: "💥 MATCH! +SCORE",
           color: "#22C55E",
           x: clickX,
           y: clickY,
@@ -246,21 +274,22 @@ export function ColorBallArena({
         onHitAnswer(ball.optionText)
       } else {
         setCombo(0)
+        setWrongFlash(true)
         setHitFeedback({
-          text: "❌ COLOR MISMATCH!",
+          text: `❌ WRONG! -${penaltyAmount} PTS`,
           color: "#EF4444",
           x: clickX,
           y: clickY,
         })
+        setTimeout(() => setWrongFlash(false), 550)
         onHitAnswer(ball.optionText)
       }
 
-      // Hide feedback after 1.2s
       setTimeout(() => {
         setHitFeedback(null)
-      }, 1200)
+      }, 1100)
     },
-    [disabled, onHitAnswer]
+    [disabled, onHitAnswer, penaltyAmount]
   )
 
   // Canvas render & physics loop
@@ -279,13 +308,12 @@ export function ColorBallArena({
       const width = canvas.width
       const height = canvas.height
 
-      // Clear with dark arena background
       ctx.clearRect(0, 0, width, height)
 
-      // Draw subtle grid pattern
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.03)"
+      // Subtle arena grid
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.035)"
       ctx.lineWidth = 1
-      const gridSize = 30
+      const gridSize = 32
       for (let x = 0; x < width; x += gridSize) {
         ctx.beginPath()
         ctx.moveTo(x, 0)
@@ -299,7 +327,7 @@ export function ColorBallArena({
         ctx.stroke()
       }
 
-      // Update & render particles
+      // Particles
       const particles = particlesRef.current
       for (let i = particles.length - 1; i >= 0; i--) {
         const p = particles[i]
@@ -324,34 +352,31 @@ export function ColorBallArena({
         ctx.restore()
       }
 
-      // Update & render balls
+      // Balls
       const balls = ballsRef.current
       for (let i = 0; i < balls.length; i++) {
         const b = balls[i]
         if (b.popped) continue
 
-        // Physics step
         b.x += b.vx
         b.y += b.vy
 
-        // Wall collisions with rebound
-        if (b.x - b.radius < 0) {
-          b.x = b.radius
+        if (b.x - b.radius < 4) {
+          b.x = b.radius + 4
           b.vx = Math.abs(b.vx)
-        } else if (b.x + b.radius > width) {
-          b.x = width - b.radius
+        } else if (b.x + b.radius > width - 4) {
+          b.x = width - b.radius - 4
           b.vx = -Math.abs(b.vx)
         }
 
-        if (b.y - b.radius < 0) {
-          b.y = b.radius
+        if (b.y - b.radius < 4) {
+          b.y = b.radius + 4
           b.vy = Math.abs(b.vy)
-        } else if (b.y + b.radius > height) {
-          b.y = height - b.radius
+        } else if (b.y + b.radius > height - 4) {
+          b.y = height - b.radius - 4
           b.vy = -Math.abs(b.vy)
         }
 
-        // Ball-to-ball soft deflection
         for (let j = i + 1; j < balls.length; j++) {
           const b2 = balls[j]
           if (b2.popped) continue
@@ -370,7 +395,6 @@ export function ColorBallArena({
             b2.x += nx * overlap
             b2.y += ny * overlap
 
-            // Swap velocities slightly
             const tempVx = b.vx
             const tempVy = b.vy
             b.vx = b2.vx
@@ -380,12 +404,10 @@ export function ColorBallArena({
           }
         }
 
-        // Draw outer glow shadow
         ctx.save()
         ctx.shadowColor = b.color
         ctx.shadowBlur = 18
 
-        // Draw ball body with 3D spherical gradient
         const grad = ctx.createRadialGradient(
           b.x - b.radius * 0.35,
           b.y - b.radius * 0.35,
@@ -395,7 +417,7 @@ export function ColorBallArena({
           b.radius
         )
         grad.addColorStop(0, "#FFFFFF")
-        grad.addColorStop(0.3, b.color)
+        grad.addColorStop(0.28, b.color)
         grad.addColorStop(1, b.color)
 
         ctx.fillStyle = grad
@@ -403,36 +425,34 @@ export function ColorBallArena({
         ctx.arc(b.x, b.y, b.radius, 0, Math.PI * 2)
         ctx.fill()
 
-        // Ball boundary ring
         ctx.shadowBlur = 0
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.4)"
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.45)"
         ctx.lineWidth = 2
         ctx.stroke()
 
-        // Shiny specular highlight spot
         ctx.fillStyle = "rgba(255, 255, 255, 0.65)"
         ctx.beginPath()
         ctx.ellipse(
           b.x - b.radius * 0.3,
           b.y - b.radius * 0.35,
-          b.radius * 0.3,
-          b.radius * 0.18,
+          b.radius * 0.28,
+          b.radius * 0.16,
           -Math.PI / 4,
           0,
           Math.PI * 2
         )
         ctx.fill()
 
-        // Text inside ball: Option Letter + Short description
         ctx.fillStyle = b.textColor
-        ctx.font = "bold 13px system-ui, sans-serif"
+        ctx.font = "bold 14px system-ui, sans-serif"
         ctx.textAlign = "center"
         ctx.textBaseline = "middle"
-        ctx.fillText(b.label, b.x, b.y - (b.radius > 35 ? 7 : 0))
+        ctx.fillText(b.label, b.x, b.y - (b.radius >= 35 ? 7 : 0))
 
-        if (b.radius > 35) {
+        if (b.radius >= 35) {
           ctx.font = "bold 9px system-ui, sans-serif"
-          const displayLabel = b.optionText.length > 9 ? b.optionText.slice(0, 8) + "…" : b.optionText
+          const shortWord = b.optionText.replace(/\s*\(.*\)/, "")
+          const displayLabel = shortWord.length > 10 ? shortWord.slice(0, 9) + "…" : shortWord
           ctx.fillText(displayLabel, b.x, b.y + 11)
         }
 
@@ -443,119 +463,161 @@ export function ColorBallArena({
     }
 
     animFrameRef.current = requestAnimationFrame(render)
-
     return () => {
       if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current)
     }
   }, [])
 
-  // Canvas resize handler
+  // Responsive canvas sizing with ResizeObserver for mobile, tablet, laptop
   useEffect(() => {
-    const handleResize = () => {
-      const container = containerRef.current
-      const canvas = canvasRef.current
-      if (container && canvas) {
-        canvas.width = container.clientWidth
-        canvas.height = 260
+    const container = containerRef.current
+    const canvas = canvasRef.current
+    if (!container || !canvas) return
+
+    const updateSize = () => {
+      const width = container.clientWidth
+      const nextHeight = width < 480 ? 230 : width < 768 ? 250 : 270
+      canvas.width = width
+      canvas.height = nextHeight
+      setCanvasHeight(nextHeight)
+
+      for (const b of ballsRef.current) {
+        b.x = Math.min(Math.max(b.radius + 4, b.x), Math.max(b.radius + 4, width - b.radius - 4))
+        b.y = Math.min(Math.max(b.radius + 4, b.y), Math.max(b.radius + 4, nextHeight - b.radius - 4))
       }
     }
-    handleResize()
-    window.addEventListener("resize", handleResize)
-    return () => window.removeEventListener("resize", handleResize)
+
+    updateSize()
+    const observer = new ResizeObserver(updateSize)
+    observer.observe(container)
+    return () => observer.disconnect()
   }, [])
 
-  // Click on Canvas to hit ball
+  const getCanvasPoint = (clientX: number, clientY: number) => {
+    const canvas = canvasRef.current
+    if (!canvas) return null
+    const rect = canvas.getBoundingClientRect()
+    if (!rect.width || !rect.height) return null
+    return {
+      x: (clientX - rect.left) * (canvas.width / rect.width),
+      y: (clientY - rect.top) * (canvas.height / rect.height),
+      uiX: clientX - rect.left,
+      uiY: clientY - rect.top,
+    }
+  }
+
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (disabled) return
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const rect = canvas.getBoundingClientRect()
-    const clickX = e.clientX - rect.left
-    const clickY = e.clientY - rect.top
+    const pt = getCanvasPoint(e.clientX, e.clientY)
+    if (!pt) return
 
-    // Check if clicked any ball
     const balls = ballsRef.current
     for (let i = balls.length - 1; i >= 0; i--) {
       const b = balls[i]
       if (b.popped) continue
-      const dist = Math.hypot(clickX - b.x, clickY - b.y)
-      if (dist <= b.radius + 6) {
-        handleHitBall(b, clickX, clickY)
+      const dist = Math.hypot(pt.x - b.x, pt.y - b.y)
+      if (dist <= b.radius + 10) {
+        handleHitBall(b, pt.uiX, pt.uiY)
         return
       }
     }
 
-    // Missed hit
-    spawnParticles(clickX, clickY, "#94A3B8", 10)
+    spawnParticles(pt.x, pt.y, "#94A3B8", 10)
     setHitFeedback({
-      text: "MISSED!",
+      text: "MISS! TAP A COLOR BALL",
       color: "#94A3B8",
-      x: clickX,
-      y: clickY,
+      x: pt.uiX,
+      y: pt.uiY,
     })
-    setTimeout(() => setHitFeedback(null), 800)
+    setTimeout(() => setHitFeedback(null), 700)
   }
 
-  // Mouse move for hover cursor
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const rect = canvas.getBoundingClientRect()
-    const mx = e.clientX - rect.left
-    const my = e.clientY - rect.top
+    const pt = getCanvasPoint(e.clientX, e.clientY)
+    if (!pt) return
 
     const hovering = ballsRef.current.some(
-      (b) => !b.popped && Math.hypot(mx - b.x, my - b.y) <= b.radius + 4
+      (b) => !b.popped && Math.hypot(pt.x - b.x, pt.y - b.y) <= b.radius + 6
     )
     setIsHoveringBall(hovering)
   }
 
   return (
     <div className="space-y-3">
-      {/* Target Color Header Bar */}
-      <div className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-950/20 backdrop-blur-sm flex flex-wrap items-center justify-between gap-3 shadow-lg shadow-rose-950/30">
-        <div className="flex items-center gap-3">
-          {/* Pulsing Target Orb */}
-          <div className="relative">
-            <div
-              className="w-10 h-10 rounded-full border-2 border-white/40 shadow-md flex items-center justify-center animate-pulse"
-              style={{
-                backgroundColor: targetColor,
-                boxShadow: `0 0 20px ${targetColor}80`,
-              }}
-            >
-              <Eye className="w-4 h-4 opacity-75" style={{ color: targetContrast }} />
+      {/* Target Color & Live Score Rule Header */}
+      <div className="p-3 sm:p-4 rounded-xl border border-rose-500/35 bg-gradient-to-r from-rose-950/35 via-slate-950/90 to-indigo-950/30 backdrop-blur-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+        <div className="flex items-center gap-3 min-w-0">
+          {canShowSwatch ? (
+            <div className="relative flex-shrink-0">
+              <div
+                className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl border-2 border-white/50 shadow-lg flex items-center justify-center"
+                style={{
+                  backgroundColor: targetColor,
+                  boxShadow: `0 0 22px ${targetColor}90`,
+                }}
+              >
+                <Eye className="w-4 h-4 opacity-80" style={{ color: targetContrast }} />
+              </div>
+              <div
+                className="absolute -inset-1 rounded-2xl opacity-35 animate-ping pointer-events-none"
+                style={{ backgroundColor: targetColor }}
+              />
             </div>
-            <div
-              className="absolute -inset-1 rounded-full opacity-40 animate-ping pointer-events-none"
-              style={{ backgroundColor: targetColor }}
-            />
-          </div>
+          ) : (
+            <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-gradient-to-br from-rose-500 via-purple-500 to-cyan-500 border border-white/30 flex items-center justify-center flex-shrink-0">
+              <Sparkles className="w-5 h-5 text-white" />
+            </div>
+          )}
 
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-black uppercase tracking-wider text-rose-300 flex items-center gap-1">
-                <Crosshair className="w-3 h-3 text-rose-400" /> TARGET TO HIT:
-              </span>
-              <span className="px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-white/10 text-white border border-white/15">
-                {correctAnswer}
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-black uppercase tracking-wider text-rose-300 flex items-center gap-1">
+                <Crosshair className="w-3.5 h-3.5 text-rose-400" />
+                {canShowSwatch ? "MATCH THIS TARGET COLOR" : "COLOR THEORY STRIKE"}
               </span>
             </div>
-            <div className="text-xs font-semibold text-white/80 mt-0.5">
-              Aim & click the bouncing ball matching the correct color!
-            </div>
+            <p className="text-xs text-white/75 mt-0.5">
+              {canShowSwatch
+                ? "Tap the bouncing ball with this exact color!"
+                : "Read the question above and hit the matching answer ball!"}
+            </p>
           </div>
         </div>
 
-        {/* Combo Multiplier Banner */}
-        <div className="flex items-center gap-2">
+        {/* Live Score, Penalty Rule & Combo HUD */}
+        <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
+          <div className="px-2.5 py-1.5 rounded-lg bg-black/50 border border-white/15 text-xs font-black text-white flex items-center gap-1.5">
+            <span className="text-white/50 font-semibold">Score:</span>
+            <span className={currentScore < 0 ? "text-rose-400" : "text-emerald-400"}>
+              {currentScore} pts
+            </span>
+            {lastScoreDelta && (
+              <span
+                className={`text-[10px] px-1.5 py-0.5 rounded font-black ${
+                  lastScoreDelta.correct
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : "bg-rose-500/20 text-rose-300"
+                }`}
+              >
+                {lastScoreDelta.delta > 0 ? `+${lastScoreDelta.delta}` : lastScoreDelta.delta}
+              </span>
+            )}
+          </div>
+
           {combo > 0 && (
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-black animate-bounce">
-              <Flame className="w-3.5 h-3.5 text-amber-400" /> {combo}x COMBO!
+            <div className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-black">
+              <Flame className="w-3.5 h-3.5 text-amber-400" /> {combo}x
             </div>
           )}
-          <div className="px-2.5 py-1 rounded-lg bg-black/40 border border-white/10 text-[11px] font-bold text-white/60">
-            Speed: <span className="text-rose-400 uppercase">{difficulty}</span>
+
+          <div className="hidden md:flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/10 text-[10px] font-bold">
+            <span className="text-emerald-400 flex items-center gap-1">
+              <CheckCircle2 className="w-3 h-3" /> Match: +Pts
+            </span>
+            <span className="text-white/25">|</span>
+            <span className="text-rose-400 flex items-center gap-1">
+              <ShieldAlert className="w-3 h-3" /> Wrong: -{penaltyAmount}
+            </span>
           </div>
         </div>
       </div>
@@ -563,54 +625,55 @@ export function ColorBallArena({
       {/* Hit the Ball Interactive Canvas Arena */}
       <div
         ref={containerRef}
-        className="relative w-full rounded-2xl overflow-hidden border border-white/15 bg-gradient-to-b from-slate-950 via-black to-slate-950 shadow-2xl"
-        style={{ minHeight: "260px" }}
+        className={`relative w-full rounded-2xl overflow-hidden border transition-colors bg-gradient-to-b from-slate-950 via-black to-slate-950 shadow-2xl ${
+          wrongFlash ? "border-rose-500 ring-2 ring-rose-500/50" : "border-white/15"
+        }`}
+        style={{ height: `${canvasHeight}px` }}
       >
         <canvas
           ref={canvasRef}
           onClick={handleCanvasClick}
           onMouseMove={handleCanvasMouseMove}
-          className={`w-full block select-none ${
+          className={`w-full h-full block select-none touch-manipulation ${
             disabled
               ? "cursor-not-allowed opacity-60"
               : isHoveringBall
               ? "cursor-pointer"
               : "cursor-crosshair"
           }`}
-          style={{ height: "260px" }}
         />
 
         {/* Floating Hit Feedback Text */}
         {hitFeedback && (
           <div
-            className="absolute pointer-events-none font-black text-sm sm:text-base px-3 py-1 rounded-full shadow-2xl border animate-in zoom-in-75 fade-in duration-200"
+            className="absolute pointer-events-none font-black text-xs sm:text-sm px-3 py-1 rounded-full shadow-2xl border animate-in zoom-in-75 fade-in duration-150 whitespace-nowrap"
             style={{
-              left: `${hitFeedback.x}px`,
-              top: `${hitFeedback.y - 30}px`,
+              left: `${Math.min(Math.max(hitFeedback.x, 70), (containerRef.current?.clientWidth || 300) - 70)}px`,
+              top: `${Math.max(28, hitFeedback.y - 26)}px`,
               transform: "translate(-50%, -50%)",
-              backgroundColor: `${hitFeedback.color}25`,
+              backgroundColor: "#090a10",
               borderColor: hitFeedback.color,
               color: hitFeedback.color,
-              boxShadow: `0 0 25px ${hitFeedback.color}80`,
+              boxShadow: `0 0 22px ${hitFeedback.color}70`,
             }}
           >
             {hitFeedback.text}
           </div>
         )}
 
-        {/* Bottom Arena Controls / Instruction overlay */}
-        <div className="absolute bottom-2 inset-x-3 flex items-center justify-between text-[11px] text-white/40 pointer-events-none">
+        {/* Bottom Arena Rule Hint */}
+        <div className="absolute bottom-2 inset-x-3 flex items-center justify-between text-[10px] sm:text-[11px] text-white/45 pointer-events-none">
           <span className="flex items-center gap-1">
-            <Crosshair className="w-3 h-3 text-white/60" /> Click or tap any ball to hit & submit answer
+            <Crosshair className="w-3 h-3 text-white/60" /> Tap matching color ball (+Score) • Wrong ball (-{penaltyAmount} pts)
           </span>
-          <span className="font-mono text-[10px] text-white/30 hidden sm:inline">
-            Physics: Real-time 60FPS Deflection Engine
+          <span className="font-mono text-[10px] text-white/35 uppercase hidden sm:inline">
+            {difficulty}
           </span>
         </div>
       </div>
 
-      {/* Ball Quick Strike Buttons (Touch / Keyboard Accessibility) */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+      {/* Responsive Quick Strike Buttons (Mobile / Tablet / Keyboard friendly) */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2 pt-0.5">
         {options.map((opt, i) => {
           const ballColor = resolveColor(opt, i)
           return (
@@ -626,19 +689,19 @@ export function ColorBallArena({
                   onHitAnswer(opt)
                 }
               }}
-              className="p-2.5 rounded-xl border border-white/10 hover:border-white/30 bg-white/5 hover:bg-white/10 transition-all text-left flex items-center gap-2 group active:scale-95 disabled:opacity-50"
+              className="min-h-[44px] p-2.5 rounded-xl border border-white/10 hover:border-white/30 bg-white/[0.04] hover:bg-white/10 transition-all text-left flex items-center gap-2.5 group active:scale-95 disabled:opacity-50 touch-manipulation"
             >
               <span
-                className="w-5 h-5 rounded-full border border-white/30 shadow flex-shrink-0 flex items-center justify-center text-[10px] font-black"
+                className="w-6 h-6 rounded-full border border-white/40 shadow flex-shrink-0 flex items-center justify-center text-[11px] font-black"
                 style={{
                   backgroundColor: ballColor,
                   color: getContrastColor(ballColor),
-                  boxShadow: `0 0 10px ${ballColor}60`,
+                  boxShadow: `0 0 10px ${ballColor}65`,
                 }}
               >
                 {String.fromCharCode(65 + i)}
               </span>
-              <span className="text-xs text-white/90 font-medium truncate flex-1 group-hover:text-white">
+              <span className="text-xs text-white/90 font-semibold truncate flex-1 group-hover:text-white">
                 {opt}
               </span>
             </button>

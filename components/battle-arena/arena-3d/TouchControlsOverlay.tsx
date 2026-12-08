@@ -3,6 +3,13 @@
 import { useRef, useState } from "react"
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, RotateCcw, Shield, Sparkles, Swords, Zap } from "lucide-react"
 
+interface ActionCooldowns {
+  punch: number   // 0 (ready) .. 1 (just used)
+  kick: number
+  special: number
+  dodge: number
+}
+
 interface TouchControlsOverlayProps {
   onMoveVector: (dx: number, dz: number, sprinting: boolean) => void
   onPunch: () => void
@@ -13,7 +20,9 @@ interface TouchControlsOverlayProps {
   onBlockChange: (blocking: boolean) => void
   onResetCamera?: () => void
   energy: number
+  specialCost?: number
   isBlocking: boolean
+  cooldowns?: ActionCooldowns
   isLandscapeCompact?: boolean
   disabled?: boolean
 }
@@ -28,7 +37,9 @@ export function TouchControlsOverlay({
   onBlockChange,
   onResetCamera,
   energy,
+  specialCost = 40,
   isBlocking,
+  cooldowns = { punch: 0, kick: 0, special: 0, dodge: 0 },
   isLandscapeCompact = false,
   disabled = false,
 }: TouchControlsOverlayProps) {
@@ -84,6 +95,8 @@ export function TouchControlsOverlay({
     onMoveVector(0, 0, false)
   }
 
+  const specialReady = energy >= specialCost && cooldowns.special <= 0.01
+
   return (
     <div
       className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 flex items-end justify-between gap-2 select-none ${
@@ -96,7 +109,7 @@ export function TouchControlsOverlay({
         onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        {/* Analog Joystick (Mouse & Touch) */}
+        {/* Analog Joystick */}
         <div className="flex flex-col items-center gap-1.5">
           <div className="flex items-center gap-1">
             <button
@@ -109,7 +122,7 @@ export function TouchControlsOverlay({
               className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase border transition-all ${
                 sprintLocked
                   ? "bg-amber-500 border-amber-300 text-slate-950 shadow-md shadow-amber-500/30"
-                  : "bg-black/65 border-white/20 text-white/75 hover:text-white"
+                  : "bg-slate-950/75 border-white/20 text-white/80 hover:text-white"
               }`}
             >
               {sprintLocked ? "RUN: ON" : "RUN: OFF"}
@@ -121,7 +134,7 @@ export function TouchControlsOverlay({
                   e.stopPropagation()
                   onResetCamera()
                 }}
-                className="w-6 h-6 rounded-full bg-black/65 border border-white/20 text-white/80 hover:text-white flex items-center justify-center"
+                className="w-6 h-6 rounded-full bg-slate-950/75 border border-white/20 text-white/80 hover:text-white flex items-center justify-center"
                 title="Reset Camera View (R)"
               >
                 <RotateCcw className="w-3 h-3" />
@@ -148,13 +161,13 @@ export function TouchControlsOverlay({
               }
             }}
             onPointerCancel={resetStick}
-            className={`relative rounded-full bg-black/60 border-2 border-cyan-400/45 backdrop-blur-md flex items-center justify-center cursor-grab active:cursor-grabbing shadow-xl ${
+            className={`relative rounded-full bg-slate-950/70 border-2 border-cyan-400/50 backdrop-blur-md flex items-center justify-center cursor-grab active:cursor-grabbing shadow-2xl ${
               isLandscapeCompact ? "w-20 h-20" : "w-24 h-24 sm:w-28 sm:h-28"
             }`}
           >
             <div className={`${isLandscapeCompact ? "w-10 h-10" : "w-12 h-12"} rounded-full border border-white/15`} />
             <div
-              className={`absolute rounded-full bg-gradient-to-br from-cyan-400 to-indigo-500 border-2 border-white/80 shadow-lg shadow-cyan-500/30 pointer-events-none ${
+              className={`absolute rounded-full bg-gradient-to-br from-cyan-400 to-indigo-500 border-2 border-white/85 shadow-lg shadow-cyan-500/40 pointer-events-none ${
                 isLandscapeCompact ? "w-8 h-8" : "w-10 h-10"
               }`}
               style={{ transform: `translate(${knobPos.x}px, ${knobPos.y}px)` }}
@@ -166,7 +179,7 @@ export function TouchControlsOverlay({
         <div
           className={`${
             isLandscapeCompact ? "hidden md:grid" : "hidden sm:grid"
-          } grid-cols-3 gap-1 bg-black/55 border border-white/15 backdrop-blur-md p-1.5 rounded-2xl`}
+          } grid-cols-3 gap-1 bg-slate-950/65 border border-white/15 backdrop-blur-md p-1.5 rounded-2xl shadow-xl`}
         >
           <div />
           <button
@@ -179,7 +192,7 @@ export function TouchControlsOverlay({
             className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-all ${
               activeDir === "up"
                 ? "bg-cyan-500 border-cyan-300 text-slate-950 scale-95"
-                : "bg-slate-900/85 border-white/20 text-white hover:bg-white/15"
+                : "bg-slate-900/90 border-white/20 text-white hover:bg-white/15"
             }`}
             title="Move Forward (W)"
           >
@@ -197,7 +210,7 @@ export function TouchControlsOverlay({
             className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-all ${
               activeDir === "left"
                 ? "bg-cyan-500 border-cyan-300 text-slate-950 scale-95"
-                : "bg-slate-900/85 border-white/20 text-white hover:bg-white/15"
+                : "bg-slate-900/90 border-white/20 text-white hover:bg-white/15"
             }`}
             title="Move Left (A)"
           >
@@ -213,7 +226,7 @@ export function TouchControlsOverlay({
             className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-all ${
               activeDir === "down"
                 ? "bg-cyan-500 border-cyan-300 text-slate-950 scale-95"
-                : "bg-slate-900/85 border-white/20 text-white hover:bg-white/15"
+                : "bg-slate-900/90 border-white/20 text-white hover:bg-white/15"
             }`}
             title="Move Backward (S)"
           >
@@ -229,7 +242,7 @@ export function TouchControlsOverlay({
             className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-all ${
               activeDir === "right"
                 ? "bg-cyan-500 border-cyan-300 text-slate-950 scale-95"
-                : "bg-slate-900/85 border-white/20 text-white hover:bg-white/15"
+                : "bg-slate-900/90 border-white/20 text-white hover:bg-white/15"
             }`}
             title="Move Right (D)"
           >
@@ -238,9 +251,9 @@ export function TouchControlsOverlay({
         </div>
       </div>
 
-      {/* Right Console Combat & Action Buttons */}
+      {/* Right Console Combat & Action Buttons with Cooldown Progress & Keycap Hints */}
       <div
-        className="pointer-events-auto grid grid-cols-3 gap-1.5 sm:gap-2 items-center touch-none bg-black/50 border border-white/15 backdrop-blur-md p-2 rounded-2xl shadow-xl"
+        className="pointer-events-auto grid grid-cols-3 gap-1.5 sm:gap-2 items-center touch-none bg-slate-950/65 border border-white/15 backdrop-blur-md p-2 rounded-2xl shadow-2xl"
         onPointerDown={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
       >
@@ -253,9 +266,16 @@ export function TouchControlsOverlay({
             e.stopPropagation()
             onDodge()
           }}
-          className="w-12 h-11 sm:w-14 sm:h-12 rounded-xl bg-slate-900/90 border border-sky-400/40 text-white text-[10px] font-black flex flex-col items-center justify-center hover:bg-sky-500/20 active:scale-95"
+          className="relative overflow-hidden w-12 h-11 sm:w-14 sm:h-12 rounded-xl bg-slate-900/95 border border-sky-400/45 text-white text-[10px] font-black flex flex-col items-center justify-center hover:bg-sky-500/20 active:scale-95"
           title="Dodge (F)"
         >
+          {cooldowns.dodge > 0 && (
+            <div
+              className="absolute inset-x-0 bottom-0 bg-sky-400/25 pointer-events-none"
+              style={{ height: `${Math.round(cooldowns.dodge * 100)}%` }}
+            />
+          )}
+          <span className="hidden sm:block absolute top-0.5 right-1 text-[8px] font-mono text-white/45">F</span>
           <Zap className="w-3.5 h-3.5 text-sky-400" />
           <span>Dodge</span>
         </button>
@@ -269,9 +289,10 @@ export function TouchControlsOverlay({
             e.stopPropagation()
             onJump()
           }}
-          className="w-12 h-11 sm:w-14 sm:h-12 rounded-xl bg-slate-900/90 border border-emerald-400/40 text-white text-[10px] font-black flex flex-col items-center justify-center hover:bg-emerald-500/20 active:scale-95"
+          className="relative w-12 h-11 sm:w-14 sm:h-12 rounded-xl bg-slate-900/95 border border-emerald-400/45 text-white text-[10px] font-black flex flex-col items-center justify-center hover:bg-emerald-500/20 active:scale-95"
           title="Jump (Space)"
         >
+          <span className="hidden sm:block absolute top-0.5 right-1 text-[8px] font-mono text-white/45">SPC</span>
           <ArrowUp className="w-3.5 h-3.5 text-emerald-400" />
           <span>Jump</span>
         </button>
@@ -291,13 +312,14 @@ export function TouchControlsOverlay({
           }}
           onPointerLeave={() => onBlockChange(false)}
           onPointerCancel={() => onBlockChange(false)}
-          className={`w-12 h-11 sm:w-14 sm:h-12 rounded-xl border text-white text-[10px] font-black flex flex-col items-center justify-center active:scale-95 ${
+          className={`relative w-12 h-11 sm:w-14 sm:h-12 rounded-xl border text-white text-[10px] font-black flex flex-col items-center justify-center active:scale-95 ${
             isBlocking
-              ? "bg-cyan-500 border-cyan-200 text-slate-950 shadow-lg shadow-cyan-500/30"
-              : "bg-slate-900/90 border-cyan-400/45 hover:bg-cyan-500/20"
+              ? "bg-cyan-500 border-cyan-200 text-slate-950 shadow-lg shadow-cyan-500/35"
+              : "bg-slate-900/95 border-cyan-400/50 hover:bg-cyan-500/20"
           }`}
           title="Hold to Block -70% DMG (Q)"
         >
+          <span className={`hidden sm:block absolute top-0.5 right-1 text-[8px] font-mono ${isBlocking ? "text-slate-950/60" : "text-white/45"}`}>Q</span>
           <Shield className={`w-3.5 h-3.5 ${isBlocking ? "text-slate-950" : "text-cyan-300"}`} />
           <span>Block</span>
         </button>
@@ -311,9 +333,16 @@ export function TouchControlsOverlay({
             e.stopPropagation()
             onPunch()
           }}
-          className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 border-2 border-blue-300/60 text-white text-[10px] font-black flex flex-col items-center justify-center shadow-lg hover:brightness-110 active:scale-95"
+          className="relative overflow-hidden w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 border-2 border-blue-300/65 text-white text-[10px] font-black flex flex-col items-center justify-center shadow-lg hover:brightness-110 active:scale-95"
           title="Punch 5 DMG (Left Click / J)"
         >
+          {cooldowns.punch > 0 && (
+            <div
+              className="absolute inset-x-0 bottom-0 bg-black/45 pointer-events-none"
+              style={{ height: `${Math.round(cooldowns.punch * 100)}%` }}
+            />
+          )}
+          <span className="hidden sm:block absolute top-0.5 right-1 text-[8px] font-mono text-white/70">J</span>
           <Swords className="w-4 h-4" />
           <span>Punch</span>
         </button>
@@ -327,9 +356,16 @@ export function TouchControlsOverlay({
             e.stopPropagation()
             onKick()
           }}
-          className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 border-2 border-amber-300/60 text-white text-[10px] font-black flex flex-col items-center justify-center shadow-lg hover:brightness-110 active:scale-95"
+          className="relative overflow-hidden w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 border-2 border-amber-300/65 text-white text-[10px] font-black flex flex-col items-center justify-center shadow-lg hover:brightness-110 active:scale-95"
           title="Kick 10 DMG (Right Click / K)"
         >
+          {cooldowns.kick > 0 && (
+            <div
+              className="absolute inset-x-0 bottom-0 bg-black/45 pointer-events-none"
+              style={{ height: `${Math.round(cooldowns.kick * 100)}%` }}
+            />
+          )}
+          <span className="hidden sm:block absolute top-0.5 right-1 text-[8px] font-mono text-white/70">K</span>
           <span className="text-xs leading-none">⚡</span>
           <span>Kick</span>
         </button>
@@ -337,19 +373,26 @@ export function TouchControlsOverlay({
         {/* Special */}
         <button
           type="button"
-          disabled={disabled || energy < 40}
+          disabled={disabled || !specialReady}
           onPointerDown={(e) => {
             e.preventDefault()
             e.stopPropagation()
             onSpecial()
           }}
-          className={`w-12 h-12 sm:w-14 sm:h-14 rounded-xl border-2 text-white text-[10px] font-black flex flex-col items-center justify-center shadow-lg active:scale-95 ${
-            energy >= 40
+          className={`relative overflow-hidden w-12 h-12 sm:w-14 sm:h-14 rounded-xl border-2 text-white text-[10px] font-black flex flex-col items-center justify-center shadow-lg active:scale-95 ${
+            specialReady
               ? "bg-gradient-to-br from-rose-500 to-purple-600 border-rose-300 animate-pulse hover:brightness-110"
-              : "bg-slate-900/70 border-white/15 opacity-50 cursor-not-allowed"
+              : "bg-slate-900/75 border-white/15 opacity-55 cursor-not-allowed"
           }`}
-          title="Special 20 DMG - 40 Energy (E)"
+          title={`Special 20 DMG - ${specialCost} Energy (E)`}
         >
+          {cooldowns.special > 0 && (
+            <div
+              className="absolute inset-x-0 bottom-0 bg-black/55 pointer-events-none"
+              style={{ height: `${Math.round(cooldowns.special * 100)}%` }}
+            />
+          )}
+          <span className="hidden sm:block absolute top-0.5 right-1 text-[8px] font-mono text-white/70">E</span>
           <Sparkles className="w-4 h-4" />
           <span>Special</span>
         </button>

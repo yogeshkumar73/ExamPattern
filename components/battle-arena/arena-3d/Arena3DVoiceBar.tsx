@@ -21,11 +21,19 @@ const ICE_SERVERS: RTCConfiguration = {
       credential: "openrelayproject",
     },
     {
+      urls: "turn:openrelay.metered.ca:443",
+      username: "openrelayproject",
+      credential: "openrelayproject",
+    },
+    {
       urls: "turn:openrelay.metered.ca:443?transport=tcp",
       username: "openrelayproject",
       credential: "openrelayproject",
     },
   ],
+  iceCandidatePoolSize: 6,
+  bundlePolicy: "max-bundle",
+  rtcpMuxPolicy: "require",
 }
 
 export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user }: Arena3DVoiceBarProps) {
@@ -43,8 +51,13 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
   const pcsRef = useRef<Map<string, RTCPeerConnection>>(new Map())
   const audiosRef = useRef<Map<string, HTMLAudioElement>>(new Map())
   const pendingRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map())
+  const makingOfferRef = useRef<Map<string, boolean>>(new Map())
+  const iceTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
   const peerIdsRef = useRef<Set<string>>(new Set())
+  const joiningRef = useRef(false)
+  const joinedRef = useRef(false)
   const isDeafenedRef = useRef(false)
+
   useEffect(() => {
     isDeafenedRef.current = isDeafened
   }, [isDeafened])
@@ -77,21 +90,49 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
     [channelId]
   )
 
+  const cleanupPeer = useCallback((targetId: string) => {
+    const t = iceTimersRef.current.get(targetId)
+    if (t) clearTimeout(t)
+    iceTimersRef.current.delete(targetId)
+    makingOfferRef.current.delete(targetId)
+    pendingRef.current.delete(targetId)
+    const pc = pcsRef.current.get(targetId)
+    if (pc) {
+      try {
+        pc.close()
+      } catch {}
+      pcsRef.current.delete(targetId)
+    }
+    const audio = audiosRef.current.get(targetId)
+    if (audio) {
+      try {
+        audio.pause()
+        audio.srcObject = null
+      } catch {}
+      audiosRef.current.delete(targetId)
+    }
+  }, [])
+
   const createPC = useCallback(
     (targetId: string): RTCPeerConnection => {
-      if (pcsRef.current.has(targetId)) return pcsRef.current.get(targetId)!
+      const existing = pcsRef.current.get(targetId)
+      if (existing && existing.signalingState !== "closed") return existing
+
       const pc = new RTCPeerConnection(ICE_SERVERS)
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((t) => pc.addTrack(t, localStreamRef.current!))
       }
+
       pc.onicecandidate = (e) => {
         if (e.candidate) sendSignal("candidate", targetId, e.candidate.toJSON())
       }
+
       pc.ontrack = (e) => {
         let a = audiosRef.current.get(targetId)
         if (!a) {
           a = new Audio()
           a.autoplay = true
+          a.volume = 1.0
           ;(a as any).playsInline = true
           audiosRef.current.set(targetId, a)
         }
@@ -99,23 +140,50 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
         a.muted = isDeafenedRef.current
         a.play().catch(() => {})
       }
+
+      pc.oniceconnectionstatechange = () => {
+        const state = pc.iceConnectionState
+        if (state === "connected" || state === "completed") {
+          const t = iceTimersRef.current.get(targetId)
+          if (t) clearTimeout(t)
+          iceTimersRef.current.delete(targetId)
+          if (joinedRef.current) setStatusText("Voice Connected")
+        } else if (state === "failed" || state === "disconnected") {
+          if (!iceTimersRef.current.has(targetId)) {
+            const timer = setTimeout(() => {
+              iceTimersRef.current.delete(targetId)
+              if (pc.signalingState !== "closed") {
+                try {
+                  pc.restartIce()
+                } catch {}
+              }
+            }, state === "failed" ? 500 : 2800)
+            iceTimersRef.current.set(targetId, timer)
+          }
+        } else if (state === "closed") {
+          cleanupPeer(targetId)
+        }
+      }
+
       pcsRef.current.set(targetId, pc)
       return pc
     },
-    [sendSignal]
+    [cleanupPeer, sendSignal]
   )
 
   const flushCandidates = async (targetId: string, pc: RTCPeerConnection) => {
     const list = pendingRef.current.get(targetId) || []
+    pendingRef.current.set(targetId, [])
     for (const c of list) {
       try {
         await pc.addIceCandidate(new RTCIceCandidate(c))
       } catch {}
     }
-    pendingRef.current.set(targetId, [])
   }
 
   const leaveVoice = useCallback(async () => {
+    joinedRef.current = false
+    joiningRef.current = false
     if (pollIntervalRef.current) {
       clearInterval(pollIntervalRef.current)
       pollIntervalRef.current = null
@@ -124,13 +192,9 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
     eventSourceRef.current = null
     localStreamRef.current?.getTracks().forEach((t) => t.stop())
     localStreamRef.current = null
-    pcsRef.current.forEach((pc) => pc.close())
-    pcsRef.current.clear()
-    audiosRef.current.forEach((a) => {
-      a.pause()
-      a.srcObject = null
-    })
-    audiosRef.current.clear()
+    for (const pid of Array.from(pcsRef.current.keys())) {
+      cleanupPeer(pid)
+    }
     peerIdsRef.current.clear()
     try {
       await fetch("/api/arena/voice-fastapi", {
@@ -143,14 +207,30 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
     setJoined(false)
     setPeerCount(0)
     setStatusText("Voice Off")
-  }, [channelId, user.id])
+  }, [channelId, cleanupPeer, user.id])
 
   const joinVoice = useCallback(async () => {
+    if (joiningRef.current || joinedRef.current) return
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setStatusText("Mic Unsupported")
+      return
+    }
+
+    joiningRef.current = true
     try {
       setStatusText("Connecting...")
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      })
+      let stream: MediaStream
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        })
+      } catch (err: any) {
+        if (err?.name === "OverconstrainedError") {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+        } else {
+          throw err
+        }
+      }
       localStreamRef.current = stream
 
       const res = await fetch("/api/arena/voice-fastapi", {
@@ -166,19 +246,49 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
           isMuted: false,
         }),
       })
+
+      if (!res.ok) {
+        stream.getTracks().forEach((t) => t.stop())
+        localStreamRef.current = null
+        setStatusText("Signal Error")
+        joiningRef.current = false
+        return
+      }
+
       const data = await res.json().catch(() => null)
       const peers: any[] = data?.peers || []
       syncPeerIds(peers.map((p: any) => p.id))
 
-      const ensureOffer = async (targetId: string) => {
-        if (!targetId || targetId === peerIdRef.current || pcsRef.current.has(targetId)) return
+      const sendOfferTo = async (targetId: string) => {
+        if (!targetId || targetId === peerIdRef.current) return
+        if (makingOfferRef.current.get(targetId)) return
         const pc = createPC(targetId)
+        if (pc.signalingState !== "stable" || pc.remoteDescription) return
+        makingOfferRef.current.set(targetId, true)
+        try {
+          const offer = await pc.createOffer({ offerToReceiveAudio: true })
+          await pc.setLocalDescription(offer)
+          await sendSignal("offer", targetId, offer)
+        } catch {} finally {
+          makingOfferRef.current.set(targetId, false)
+        }
+      }
+
+      const ensureOffer = async (targetId: string) => {
+        if (!targetId || targetId === peerIdRef.current) return
+        const existing = pcsRef.current.get(targetId)
+        if (existing && existing.signalingState !== "closed") return
+
         if (peerIdRef.current > targetId) {
-          try {
-            const offer = await pc.createOffer({ offerToReceiveAudio: true })
-            await pc.setLocalDescription(offer)
-            await sendSignal("offer", targetId, offer)
-          } catch {}
+          await sendOfferTo(targetId)
+        } else {
+          // Create peer connection ready for remote offer; if none arrives within 3s, politely initiate
+          const pc = createPC(targetId)
+          setTimeout(() => {
+            if (joinedRef.current && pc.signalingState === "stable" && !pc.remoteDescription) {
+              sendOfferTo(targetId)
+            }
+          }, 3000)
         }
       }
 
@@ -187,9 +297,10 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
           if (!sig?.fromId || sig.fromId === peerIdRef.current) return
           const pc = createPC(sig.fromId)
           if (sig.type === "offer") {
-            if (pc.signalingState !== "stable") {
-              if (peerIdRef.current > sig.fromId) return
-              await pc.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit)
+            const offerCollision = makingOfferRef.current.get(sig.fromId) || pc.signalingState !== "stable"
+            if (offerCollision) {
+              if (peerIdRef.current > sig.fromId) return // impolite peer ignores colliding offer
+              await pc.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit).catch(() => {})
             }
             await pc.setRemoteDescription(new RTCSessionDescription(sig.payload))
             await flushCandidates(sig.fromId, pc)
@@ -201,7 +312,7 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
               await pc.setRemoteDescription(new RTCSessionDescription(sig.payload))
               await flushCandidates(sig.fromId, pc)
             }
-          } else if (sig.type === "candidate") {
+          } else if (sig.type === "candidate" && sig.payload) {
             if (pc.remoteDescription) {
               await pc.addIceCandidate(new RTCIceCandidate(sig.payload)).catch(() => {})
             } else {
@@ -213,6 +324,7 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
         } catch {}
       }
 
+      eventSourceRef.current?.close()
       const es = new EventSource(
         `/api/arena/voice-fastapi?action=stream&roomId=${encodeURIComponent(channelId)}&peerId=${encodeURIComponent(peerIdRef.current)}`
       )
@@ -243,11 +355,8 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
           if (peerId) {
             peerIdsRef.current.delete(peerId)
             setPeerCount(peerIdsRef.current.size)
+            cleanupPeer(peerId)
           }
-          pcsRef.current.get(peerId)?.close()
-          pcsRef.current.delete(peerId)
-          audiosRef.current.get(peerId)?.pause()
-          audiosRef.current.delete(peerId)
         } catch {}
       })
       es.addEventListener("signal", async (e: MessageEvent) => {
@@ -256,6 +365,10 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
         } catch {}
       })
 
+      joinedRef.current = true
+      setJoined(true)
+      setStatusText(peers.length > 0 ? "Voice Connected" : "Full-Duplex Live")
+
       for (const p of peers) {
         await ensureOffer(p.id)
       }
@@ -263,7 +376,7 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
       if (pollIntervalRef.current) clearInterval(pollIntervalRef.current)
       let pollBusy = false
       pollIntervalRef.current = setInterval(async () => {
-        if (pollBusy) return
+        if (pollBusy || !joinedRef.current) return
         pollBusy = true
         try {
           const pollRes = await fetch(
@@ -285,14 +398,16 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
         } catch {} finally {
           pollBusy = false
         }
-      }, 1800)
-
-      setJoined(true)
-      setStatusText("Full-Duplex Live")
-    } catch {
-      setStatusText("Mic Denied")
+      }, 1500)
+    } catch (err: any) {
+      localStreamRef.current?.getTracks().forEach((t) => t.stop())
+      localStreamRef.current = null
+      const denied = err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError"
+      setStatusText(denied ? "Mic Denied" : "No Mic Found")
+    } finally {
+      joiningRef.current = false
     }
-  }, [channelId, createPC, sendSignal, syncPeerIds, user.avatar, user.id, user.name])
+  }, [channelId, cleanupPeer, createPC, sendSignal, syncPeerIds, user.avatar, user.id, user.name])
 
   useEffect(() => {
     if (!joined) return
@@ -350,56 +465,51 @@ export function Arena3DVoiceBar({ roomId, team = "solo", teamMode = "ffa", user 
         <button
           type="button"
           onClick={() => setVoiceScope((s) => (s === "room" ? "team" : "room"))}
-          className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-bold text-cyan-300 hover:bg-white/20"
-          title="Switch Voice Channel Scope"
+          className="px-1.5 py-0.5 rounded bg-white/10 text-cyan-300 font-bold hover:bg-white/20"
+          title="Switch between All-Room Voice and Team-Only Voice"
         >
-          {voiceScope === "team" ? "Team Ch" : "All Ch"}
+          {voiceScope === "team" ? "Team" : "All"}
         </button>
       )}
 
-      {joined ? (
+      {!joined ? (
+        <button
+          type="button"
+          onClick={joinVoice}
+          className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-black flex items-center gap-1"
+        >
+          <PhoneCall className="w-3 h-3" /> Voice
+        </button>
+      ) : (
         <>
-          <Badge className="bg-emerald-500/20 text-emerald-300 border-none text-[10px] px-1.5 py-0">
+          <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-500/40 text-[10px] px-1.5 py-0">
             {peerCount + 1} Live
           </Badge>
           <button
             type="button"
             onClick={toggleMute}
-            className={`w-6 h-6 rounded-lg flex items-center justify-center ${
-              isMuted ? "bg-rose-500/30 text-rose-300" : "bg-white/10 text-emerald-300"
-            }`}
-            title={isMuted ? "Unmute" : "Mute"}
+            className={`p-1 rounded-lg ${isMuted ? "bg-rose-600 text-white" : "bg-white/10 text-white hover:bg-white/20"}`}
+            title={isMuted ? "Unmute Mic" : "Mute Mic"}
           >
             {isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
           </button>
           <button
             type="button"
             onClick={toggleDeafen}
-            className={`w-6 h-6 rounded-lg flex items-center justify-center ${
-              isDeafened ? "bg-amber-500/30 text-amber-300" : "bg-white/10 text-cyan-300"
-            }`}
-            title={isDeafened ? "Undeafen" : "Deafen"}
+            className={`p-1 rounded-lg ${isDeafened ? "bg-amber-600 text-white" : "bg-white/10 text-white hover:bg-white/20"}`}
+            title={isDeafened ? "Undeafen" : "Deafen Audio"}
           >
             {isDeafened ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
           </button>
           <button
             type="button"
             onClick={leaveVoice}
-            className="w-6 h-6 rounded-lg bg-rose-500/25 text-rose-300 flex items-center justify-center hover:bg-rose-500/40"
-            title="Disconnect Voice"
+            className="p-1 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white"
+            title="Leave Voice"
           >
             <PhoneOff className="w-3.5 h-3.5" />
           </button>
         </>
-      ) : (
-        <button
-          type="button"
-          onClick={joinVoice}
-          className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[10px] flex items-center gap-1"
-          title="Connect Full-Duplex Multicast Voice"
-        >
-          <PhoneCall className="w-3 h-3" /> Voice
-        </button>
       )}
     </div>
   )

@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge"
 import { Textarea } from "@/components/ui/textarea"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Users, Play, RotateCcw, CheckCircle, RefreshCw, Star, Sparkles, Mic, PhoneCall, Send, PhoneOff, MessageSquare, Bot, MicOff, AlertCircle, Volume2, Radio, Check, HelpCircle, Upload, FileText, ShieldCheck, SearchCheck, GitBranch, Trash2 } from "lucide-react"
+import { Users, Play, RotateCcw, RotateCw, CheckCircle, RefreshCw, Star, Sparkles, Mic, PhoneCall, Send, PhoneOff, MessageSquare, Bot, MicOff, AlertCircle, Volume2, Radio, Check, HelpCircle, Upload, FileText, ShieldCheck, SearchCheck, GitBranch, Trash2, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Layers } from "lucide-react"
 import { getStoredSession } from "@/lib/session-storage"
 import type {
   AnswerVerificationResult,
@@ -78,9 +78,12 @@ const HIGH_PROBABILITY_STARTERS: Record<string, string> = {
 
 export function InterviewPrepWorkspace() {
   const [questions, setQuestions] = useState<InterviewQuestion[]>([])
-  const [loading, setLoading] = useState(true)
-  const [selectedCategory, setSelectedCategory] = useState("React")
+  const [loading, setLoading] = useState(false)
+  const [selectedCategory, setSelectedCategory] = useState("")
   const [selectedDifficulty, setSelectedDifficulty] = useState("Medium")
+  const [questionStyle, setQuestionStyle] = useState<"conceptual" | "coding" | "scenario" | "cross_question">("conceptual")
+  const [customTopicText, setCustomTopicText] = useState("")
+  const [isGeneratingQuestions, setIsGeneratingQuestions] = useState(false)
   const [generateCount, setGenerateCount] = useState<number>(5)
   const [personalize, setPersonalize] = useState<boolean>(true)
   const [activeTab, setActiveTab] = useState<"setup" | "chat" | "voice">("setup")
@@ -142,7 +145,26 @@ export function InterviewPrepWorkspace() {
   const [activeAnswerCheck, setActiveAnswerCheck] = useState<AnswerVerificationResult | null>(null)
   const [isVerifyingAnswer, setIsVerifyingAnswer] = useState(false)
   const [voiceVerdict, setVoiceVerdict] = useState<{ verdict?: string; factCheckNote?: string; engine?: string } | null>(null)
+  const [voiceQuota, setVoiceQuota] = useState<{
+    limit: number
+    used: number
+    remaining: number
+    resetAt: number
+    resetInSeconds: number
+  } | null>(null)
+  const [showVoiceOptions, setShowVoiceOptions] = useState(false)
+  const voiceScrollRef = useRef<HTMLDivElement>(null)
   const pdfFileInputRef = useRef<HTMLInputElement>(null)
+
+  // Foldable UI & 3D Flipping Cards State
+  const [showPdfEngine, setShowPdfEngine] = useState(false)
+  const [showCustomVerifyBox, setShowCustomVerifyBox] = useState(false)
+  const [showAiGeneratorBar, setShowAiGeneratorBar] = useState(false)
+  const [bankViewMode, setBankViewMode] = useState<"flip" | "list">("flip")
+  const [flipCardIndex, setFlipCardIndex] = useState(0)
+  const [isMainCardFlipped, setIsMainCardFlipped] = useState(false)
+  const [flippedCardIds, setFlippedCardIds] = useState<Set<string>>(new Set())
+  const [isCrossCardFlipped, setIsCrossCardFlipped] = useState(false)
 
   const difficultyColors: Record<string, string> = {
     Easy: "bg-green-500",
@@ -155,7 +177,6 @@ export function InterviewPrepWorkspace() {
     if (stored?.user?.id) {
       setUserId(stored.user.id)
     }
-    loadQuestions()
   }, [])
 
   useEffect(() => {
@@ -163,6 +184,36 @@ export function InterviewPrepWorkspace() {
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight
     }
   }, [chatMessages])
+
+  useEffect(() => {
+    if (voiceScrollRef.current) {
+      voiceScrollRef.current.scrollTop = voiceScrollRef.current.scrollHeight
+    }
+  }, [voiceConvHistory, isAiThinking])
+
+  const fetchVoiceQuota = async (uid?: string | null) => {
+    try {
+      const targetId = uid ?? userId ?? "guest"
+      const res = await fetch(`/api/interview/voice?userId=${encodeURIComponent(targetId)}`)
+      const data = await res.json()
+      if (data?.success && data.rateLimit) {
+        setVoiceQuota(data.rateLimit)
+      }
+    } catch {}
+  }
+
+  useEffect(() => {
+    if (activeTab !== "voice") return
+    fetchVoiceQuota()
+
+    // Periodically check so when the 10-hour window expires, quota refreshes automatically
+    const interval = setInterval(() => {
+      if (voiceQuota && Date.now() >= voiceQuota.resetAt) {
+        fetchVoiceQuota()
+      }
+    }, 30_000)
+    return () => clearInterval(interval)
+  }, [activeTab, userId, voiceQuota?.resetAt])
 
   // Call timer
   useEffect(() => {
@@ -194,6 +245,8 @@ export function InterviewPrepWorkspace() {
       const data = await response.json()
       if (data.success && Array.isArray(data.questions)) {
         setQuestions(data.questions)
+        setFlipCardIndex(0)
+        setIsMainCardFlipped(false)
       }
     } catch (error) {
       console.error("Failed to load interview questions:", error)
@@ -280,7 +333,7 @@ export function InterviewPrepWorkspace() {
           action: "generate_from_pdf",
           pdfText: activeText,
           documentTitle: pdfContext?.fileName || "Student PDF Notes",
-          category: selectedCategory,
+          category: selectedCategory || "Basics",
           difficulty: selectedDifficulty,
           count: Math.max(3, Math.min(8, generateCount || 5)),
         }),
@@ -330,7 +383,7 @@ export function InterviewPrepWorkspace() {
         body: JSON.stringify({
           action: "recheck_question",
           prompt: cleanPrompt,
-          category: selectedCategory,
+          category: selectedCategory || "Basics",
           difficulty: selectedDifficulty,
           pdfText: pdfContext?.extractedText || pastedPdfInput || "",
         }),
@@ -418,10 +471,10 @@ export function InterviewPrepWorkspace() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           userId: activeUserId,
-          categories: [selectedCategory],
+          categories: [selectedCategory || "Basics"],
           mode: "Text",
           count: generateCount,
-          customQuestions: pdfOrVerifiedQs.length > 0 ? pdfOrVerifiedQs : undefined,
+          customQuestions: pdfOrVerifiedQs.length > 0 ? pdfOrVerifiedQs : (questions.length > 0 ? questions.slice(0, Math.max(3, generateCount)) : undefined),
         }),
       })
 
@@ -538,7 +591,7 @@ export function InterviewPrepWorkspace() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           messages: [...history, { role: "user", content: userMessage }],
-          category: selectedCategory,
+          category: selectedCategory || "Basics",
           difficulty: selectedDifficulty,
           pdfContext: pdfContext?.extractedText || pastedPdfInput || "",
           documentTitle: pdfContext?.fileName || "",
@@ -559,8 +612,21 @@ export function InterviewPrepWorkspace() {
     }
   }
 
-  // ─── Voice Call (PDF-Aware + Live Verification + Cross-Questioning + TTS) ──
+  // ─── Voice Call (PDF-Aware + Live Verification + 10h Rate Limit + TTS) ──
+  const formatResetRemaining = (resetAt?: number, fallbackSecs = 36000) => {
+    const secs = resetAt ? Math.max(0, Math.ceil((resetAt - Date.now()) / 1000)) : fallbackSecs
+    const h = Math.floor(secs / 3600)
+    const m = Math.ceil((secs % 3600) / 60)
+    if (h <= 0 && m <= 0) return "Refreshing..."
+    return h > 0 ? `${h}h ${m}m` : `${m}m`
+  }
+
   const startVoiceCall = async () => {
+    if (voiceQuota && voiceQuota.remaining <= 0 && Date.now() < voiceQuota.resetAt) {
+      setVoiceError(`10-hour voice limit reached (${voiceQuota.limit} turns). Refreshes automatically in ${formatResetRemaining(voiceQuota.resetAt)}.`)
+      return
+    }
+    const domain = selectedCategory || "Basics"
     setIsCalling(true)
     setIsListening(false)
     setIsAiSpeaking(false)
@@ -571,9 +637,9 @@ export function InterviewPrepWorkspace() {
     setVoiceVerdict(null)
 
     const starter = pdfContext?.extractedText
-      ? `Welcome to your live mock interview based on your uploaded document ${pdfContext.fileName}. Let's start with ${pdfContext.detectedTopics?.[0] || selectedCategory}: can you explain the core concept from your document and what edge cases could break it?`
-      : HIGH_PROBABILITY_STARTERS[selectedCategory] ||
-        `Hello! I'm your AI Technical Interviewer. Let's do a live mock interview for ${selectedCategory} at ${selectedDifficulty} level. Are you ready to begin?`
+      ? `Hi! I've reviewed your document ${pdfContext.fileName}. Let's chat naturally about ${pdfContext.detectedTopics?.[0] || domain} — could you walk me through the core idea in your own words?`
+      : HIGH_PROBABILITY_STARTERS[domain] ||
+        `Hi! I'm your AI interviewer today. Let's have a relaxed, focused conversation on ${domain} at the ${selectedDifficulty} level. Ready whenever you are — how would you start?`
 
     setAiVoiceResponse(starter)
     setVoiceConvHistory([{ role: "assistant", content: starter }])
@@ -732,9 +798,10 @@ export function InterviewPrepWorkspace() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          userId: userId || "guest",
           transcript,
           conversationHistory: voiceConvHistory,
-          category: selectedCategory,
+          category: selectedCategory || "Basics",
           difficulty: selectedDifficulty,
           pdfContext: pdfContext?.extractedText || pastedPdfInput || "",
           documentTitle: pdfContext?.fileName || "",
@@ -743,9 +810,19 @@ export function InterviewPrepWorkspace() {
       })
 
       const data = await response.json()
+      if (data?.rateLimit) {
+        setVoiceQuota(data.rateLimit)
+      }
+
+      if (response.status === 429 || data?.rateLimited) {
+        stopListening()
+        setVoiceError(data.message || "Voice interview 10-hour limit reached. Please wait for automatic refresh.")
+        return
+      }
+
       const aiReply = data.success && data.response
         ? data.response
-        : "Interesting perspective. Can you elaborate on that?"
+        : "That makes sense. Could you share a bit more detail on how you'd handle edge cases?"
 
       setVoiceVerdict({
         verdict: data.verdict,
@@ -757,7 +834,7 @@ export function InterviewPrepWorkspace() {
       speakText(aiReply)
     } catch (err) {
       console.error("Voice API error:", err)
-      const fallback = "I see. Could you elaborate on that approach?"
+      const fallback = "I see — could you walk me through a quick example of that?"
       setAiVoiceResponse(fallback)
       speakText(fallback)
     } finally {
@@ -765,20 +842,35 @@ export function InterviewPrepWorkspace() {
     }
   }
 
-  // Generate more questions
-  const handleGenerateQuestions = async () => {
+  // Generate / Auto-Fill questions based on selected Topic + Question Style + Difficulty
+  const handleGenerateQuestions = async (overrideCat?: string, overrideDiff?: string, overrideTopic?: string) => {
+    const cat = overrideCat ?? selectedCategory
+    const diff = overrideDiff ?? selectedDifficulty
+    if (!cat) return
+
+    const styleLabelMap: Record<string, string> = {
+      conceptual: "core fundamentals & conceptual",
+      coding: "hands-on coding & implementation",
+      scenario: "real-world debugging & architecture scenario",
+      cross_question: "follow-up cross-question deep dive",
+    }
+    const styleDesc = styleLabelMap[questionStyle] || "technical"
+    const topicFocus = (overrideTopic ?? customTopicText).trim()
+
+    setIsGeneratingQuestions(true)
     try {
-      if (personalize && userId) {
-        const generated: any[] = []
-        for (let i = 0; i < generateCount; i++) {
+      if (personalize) {
+        const generated: InterviewQuestion[] = []
+        const batchCount = Math.max(1, Math.min(10, generateCount || 3))
+        for (let i = 0; i < batchCount; i++) {
           const r = await fetch('/api/ai/interview-question', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              userId,
-              category: selectedCategory,
-              difficulty: selectedDifficulty,
-              prompt: `Generate a ${selectedDifficulty} difficulty interview question for ${selectedCategory}.`
+              userId: userId || 'guest',
+              category: cat,
+              difficulty: diff,
+              prompt: `Generate a ${diff} difficulty ${styleDesc} interview question for ${cat}${topicFocus ? ` focusing on "${topicFocus}"` : ""}.`
             })
           })
           const d = await r.json()
@@ -786,20 +878,40 @@ export function InterviewPrepWorkspace() {
             generated.push({
               _id: `ai-${Date.now()}-${i}`,
               prompt: d.result.question,
-              category: selectedCategory,
-              difficulty: selectedDifficulty
+              category: cat,
+              difficulty: diff as "Easy" | "Medium" | "Hard",
+              source: "ai",
             })
           }
         }
-        if (generated.length) setQuestions(prev => [...generated, ...prev])
-      } else {
-        const res = await fetch(`/api/interview/questions?category=${encodeURIComponent(selectedCategory)}&difficulty=${encodeURIComponent(selectedDifficulty)}&count=${generateCount}`)
-        const data = await res.json()
-        if (data.success && Array.isArray(data.questions)) setQuestions(data.questions)
+        if (generated.length > 0) {
+          setQuestions(prev => [...generated, ...prev])
+          setFlipCardIndex(0)
+          setIsMainCardFlipped(false)
+          return
+        }
+      }
+
+      const res = await fetch(`/api/interview/questions?category=${encodeURIComponent(cat)}&difficulty=${encodeURIComponent(diff)}&count=${generateCount}`)
+      const data = await res.json()
+      if (data.success && Array.isArray(data.questions)) {
+        setQuestions(data.questions)
+        setFlipCardIndex(0)
+        setIsMainCardFlipped(false)
       }
     } catch (err) {
       console.error('Generate failed', err)
+    } finally {
+      setIsGeneratingQuestions(false)
     }
+  }
+
+  const handleSelectTopicAndAutoFill = async (cat: string, diff?: string, topicNote?: string) => {
+    const nextDiff = diff || selectedDifficulty
+    setSelectedCategory(cat)
+    if (diff) setSelectedDifficulty(diff)
+    if (topicNote !== undefined) setCustomTopicText(topicNote)
+    await loadQuestions(cat, nextDiff)
   }
 
   if (loading) {
@@ -841,43 +953,46 @@ export function InterviewPrepWorkspace() {
         </div>
       )}
 
-      {/* --- PDF INPUT, FETCH & CROSS-QUESTION / VERIFICATION PANEL --- */}
+      {/* --- FOLDABLE PDF INPUT, FETCH & CROSS-QUESTION / VERIFICATION PANEL --- */}
       {!mockInterview && !isCalling && (
-        <Card className="border-2 border-cyan-500/20 bg-slate-950/60 shadow-xl">
-          <CardHeader className="pb-3 border-b border-white/10">
+        <Card className="border-2 border-cyan-500/20 bg-slate-950/60 shadow-xl overflow-hidden">
+          <CardHeader
+            onClick={() => setShowPdfEngine((v) => !v)}
+            className="p-3.5 sm:p-4 cursor-pointer select-none hover:bg-cyan-500/5 transition-colors"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <div className="p-2 rounded-xl bg-cyan-500/15 text-cyan-400">
-                  <FileText className="w-5 h-5" />
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-2 rounded-xl bg-cyan-500/15 text-cyan-400 shrink-0">
+                  <FileText className="w-4 h-4 sm:w-5 sm:h-5" />
                 </div>
-                <div>
-                  <CardTitle className="text-base font-black text-white">
-                    PDF Fetch, Question Verifier & Cross-Question Engine
+                <div className="min-w-0">
+                  <CardTitle className="text-sm sm:text-base font-black text-white truncate">
+                    PDF Fetch, Question Verifier &amp; Cross-Question Engine
                   </CardTitle>
-                  <CardDescription className="text-xs">
-                    Upload your resume, syllabus, or study PDF (or paste text) — AI generates grounded interview questions, rechecks accuracy, & probes with cross-questions.
+                  <CardDescription className="text-[11px] sm:text-xs truncate">
+                    {pdfContext
+                      ? `Active PDF: ${pdfContext.fileName} (${pdfContext.charCount.toLocaleString()} chars)`
+                      : "Click to upload resume/syllabus PDF or paste study notes"}
                   </CardDescription>
                 </div>
               </div>
-              {pdfContext && (
-                <div className="flex items-center gap-2">
-                  <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold">
-                    <CheckCircle className="w-3 h-3 mr-1" /> PDF Active: {pdfContext.fileName} ({pdfContext.charCount.toLocaleString()} chars)
+
+              <div className="flex items-center gap-2 shrink-0">
+                {pdfContext && (
+                  <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
+                    <CheckCircle className="w-3 h-3 mr-1" /> Active
                   </Badge>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={handleClearPdfContext}
-                    className="h-7 px-2 text-rose-400 hover:text-rose-300 text-xs"
-                  >
-                    <Trash2 className="w-3.5 h-3.5 mr-1" /> Clear
-                  </Button>
-                </div>
-              )}
+                )}
+                <Button type="button" variant="ghost" size="sm" className="h-8 px-2.5 text-xs font-bold text-cyan-400 gap-1">
+                  <span>{showPdfEngine ? "Fold" : "Open"}</span>
+                  {showPdfEngine ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </Button>
+              </div>
             </div>
           </CardHeader>
-          <CardContent className="pt-4 space-y-3">
+
+          {(showPdfEngine || Boolean(pdfError)) && (
+          <CardContent className="pt-3 border-t border-white/10 space-y-3 animate-in fade-in duration-200">
             <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-start">
               <div className="md:col-span-4 space-y-2">
                 <input
@@ -938,7 +1053,7 @@ export function InterviewPrepWorkspace() {
                       disabled={!pastedPdfInput.trim()}
                       className="text-xs font-bold h-8 rounded-lg border-white/15"
                     >
-                      <Check className="w-3.5 h-3.5 mr-1 text-emerald-400" /> Use Notes in Chat & Voice
+                      <Check className="w-3.5 h-3.5 mr-1 text-emerald-400" /> Use Notes in Chat &amp; Voice
                     </Button>
                     <Button
                       type="button"
@@ -949,7 +1064,7 @@ export function InterviewPrepWorkspace() {
                     >
                       {isGeneratingFromPdf ? (
                         <>
-                          <RefreshCw className="w-3.5 h-3.5 mr-1.5 animate-spin" /> Generating & Verifying...
+                          <RefreshCw className="w-3.5 h-3.5 mr-1.5 animate-spin" /> Generating &amp; Verifying...
                         </>
                       ) : (
                         <>
@@ -957,9 +1072,20 @@ export function InterviewPrepWorkspace() {
                         </>
                       )}
                     </Button>
+                    {pdfContext && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={handleClearPdfContext}
+                        className="h-8 px-2 text-rose-400 hover:text-rose-300 text-xs"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 mr-1" /> Clear
+                      </Button>
+                    )}
                   </div>
                   <span className="text-[10px] text-muted-foreground">
-                    Works across Assessment, Coach Chat & Live Voice Call
+                    Works across Assessment, Coach Chat &amp; Live Voice Call
                   </span>
                 </div>
               </div>
@@ -972,6 +1098,7 @@ export function InterviewPrepWorkspace() {
               </div>
             )}
           </CardContent>
+          )}
         </Card>
       )}
 
@@ -1012,11 +1139,34 @@ export function InterviewPrepWorkspace() {
                     />
 
                     {mockInterview.questions[mockInterview.currentQuestionIndex].crossQuestion && (
-                      <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2">
-                        <GitBranch className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                        <div>
-                          <span className="font-black uppercase text-[10px] block text-amber-400">Cross-Question Challenge</span>
-                          <span>{mockInterview.questions[mockInterview.currentQuestionIndex].crossQuestion}</span>
+                      <div
+                        onClick={() => setIsCrossCardFlipped((v) => !v)}
+                        className="cursor-pointer select-none [perspective:1000px]"
+                      >
+                        <div
+                          className={`relative transition-transform duration-500 [transform-style:preserve-3d] ${
+                            isCrossCardFlipped ? "[transform:rotateY(180deg)]" : ""
+                          }`}
+                        >
+                          {/* Front of Cross-Question Flip Card */}
+                          <div className="[backface-visibility:hidden] p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <GitBranch className="w-4 h-4 text-amber-400 shrink-0" />
+                              <span className="font-black uppercase text-[11px] text-amber-300">
+                                Cross-Question Challenge Available
+                              </span>
+                            </div>
+                            <span className="text-[11px] font-bold text-amber-400 flex items-center gap-1 shrink-0">
+                              <RotateCw className="w-3 h-3" /> Flip to Reveal
+                            </span>
+                          </div>
+                          {/* Back of Cross-Question Flip Card */}
+                          <div className="[backface-visibility:hidden] [transform:rotateY(180deg)] absolute inset-0 p-3 rounded-xl bg-amber-950/90 border border-amber-400/50 text-xs text-amber-100 flex items-center justify-between gap-2">
+                            <span className="leading-snug line-clamp-2">
+                              {mockInterview.questions[mockInterview.currentQuestionIndex].crossQuestion}
+                            </span>
+                            <span className="text-[10px] font-bold text-amber-300 shrink-0">Flip Back</span>
+                          </div>
                         </div>
                       </div>
                     )}
@@ -1139,143 +1289,487 @@ export function InterviewPrepWorkspace() {
               </CardContent>
             </Card>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-              <Card className="border-2 border-indigo-500/10 shadow-xl">
-                <CardHeader className="bg-muted/10 border-b">
-                  <CardTitle className="text-lg font-black text-indigo-500">Configure Assessment</CardTitle>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
+              <Card className="border-2 border-indigo-500/15 shadow-xl">
+                <CardHeader className="bg-muted/10 border-b p-4 sm:p-5">
+                  <CardTitle className="text-base sm:text-lg font-black text-indigo-400">
+                    1. Select Topic &amp; Question Options
+                  </CardTitle>
+                  <CardDescription className="text-xs">
+                    Choose your topic and question style below — matching questions auto-fill in the Question Bank.
+                  </CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-6 pt-6">
-                  <div className="space-y-2">
-                    <label className="text-xs font-bold uppercase text-muted-foreground">Focus Area</label>
-                    <Select 
-                      value={selectedCategory} 
-                      onValueChange={(cat) => {
-                        setSelectedCategory(cat)
-                        loadQuestions(cat, selectedDifficulty)
-                      }}
-                    >
-                      <SelectTrigger className="h-12 border-2 rounded-xl font-bold"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        {categories.map((cat) => <SelectItem key={cat} value={cat} className="font-bold">{cat}</SelectItem>)}
-                      </SelectContent>
-                    </Select>
+                <CardContent className="space-y-4 p-4 sm:p-5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-bold uppercase text-muted-foreground">Topic / Focus Area</label>
+                      <Select
+                        value={selectedCategory}
+                        onValueChange={(cat) => handleSelectTopicAndAutoFill(cat)}
+                      >
+                        <SelectTrigger className="h-11 border-2 rounded-xl font-bold text-xs sm:text-sm">
+                          <SelectValue placeholder="Choose a Topic..." />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {categories.map((cat) => (
+                            <SelectItem key={cat} value={cat} className="font-bold">
+                              {cat}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-bold uppercase text-muted-foreground">Difficulty</label>
+                      <Select
+                        value={selectedDifficulty}
+                        onValueChange={(diff) => {
+                          setSelectedDifficulty(diff)
+                          if (selectedCategory) loadQuestions(selectedCategory, diff)
+                        }}
+                      >
+                        <SelectTrigger className="h-11 border-2 rounded-xl font-bold text-xs sm:text-sm">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {difficulties.map((diff) => (
+                            <SelectItem key={diff} value={diff} className="font-bold">
+                              {diff.toUpperCase()}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
                   </div>
-                  <div className="space-y-2">
-                    <label className="text-xs font-bold uppercase text-muted-foreground">Difficulty</label>
-                    <Select 
-                      value={selectedDifficulty} 
-                      onValueChange={(diff) => {
-                        setSelectedDifficulty(diff)
-                        loadQuestions(selectedCategory, diff)
-                      }}
-                    >
-                      <SelectTrigger className="h-12 border-2 rounded-xl font-bold"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        {difficulties.map((diff) => <SelectItem key={diff} value={diff} className="font-bold">{diff.toUpperCase()}</SelectItem>)}
-                      </SelectContent>
-                    </Select>
+
+                  {/* Question Type / Generation Option */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-bold uppercase text-muted-foreground">Question Option</label>
+                      <Select
+                        value={questionStyle}
+                        onValueChange={(val: any) => setQuestionStyle(val)}
+                      >
+                        <SelectTrigger className="h-10 border-2 rounded-xl font-bold text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="conceptual">Conceptual &amp; Fundamentals</SelectItem>
+                          <SelectItem value="coding">Coding &amp; Implementation</SelectItem>
+                          <SelectItem value="scenario">Real-World Scenario</SelectItem>
+                          <SelectItem value="cross_question">Cross-Question Deep Dive</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-bold uppercase text-muted-foreground">Specific Sub-Topic (Auto-Fill)</label>
+                      <Input
+                        value={customTopicText}
+                        onChange={(e) => setCustomTopicText(e.target.value)}
+                        placeholder={selectedCategory ? `e.g. ${selectedCategory} Hooks / Patterns` : "Pick a topic or type sub-topic..."}
+                        className="h-10 border-2 rounded-xl text-xs"
+                      />
+                    </div>
                   </div>
-                  <Button onClick={startMockInterview} size="lg" className="w-full h-14 font-black bg-indigo-600 hover:bg-indigo-700 text-white shadow-xl" disabled={isStarting}>
-                    {isStarting ? <RefreshCw className="w-5 h-5 animate-spin mr-2" /> : <Play className="w-5 h-5 mr-2" />} Begin Mock Interview
-                  </Button>
+
+                  {/* Quick Topic Presets to Auto-Fill in 1 Tap */}
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] font-bold uppercase text-muted-foreground block">Quick Topic Presets</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {HIGH_PROB_TOPICS.slice(0, 6).map((preset, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => handleSelectTopicAndAutoFill(preset.category, preset.difficulty, preset.label)}
+                          className={`text-[11px] px-2.5 py-1 rounded-lg border font-bold transition-all ${
+                            selectedCategory === preset.category && customTopicText === preset.label
+                              ? "border-indigo-500 bg-indigo-500/20 text-indigo-300"
+                              : "border-white/10 bg-muted/30 text-muted-foreground hover:text-foreground hover:border-indigo-500/40"
+                          }`}
+                        >
+                          {preset.category}: {preset.label.split(":")[1]?.trim() || preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={!selectedCategory || isGeneratingQuestions}
+                      onClick={() => handleGenerateQuestions()}
+                      className="h-11 sm:flex-1 border-2 border-cyan-500/40 text-cyan-400 hover:bg-cyan-500/10 font-bold text-xs sm:text-sm"
+                    >
+                      {isGeneratingQuestions ? (
+                        <RefreshCw className="w-4 h-4 animate-spin mr-1.5" />
+                      ) : (
+                        <Sparkles className="w-4 h-4 mr-1.5" />
+                      )}
+                      Auto-Fill {generateCount} Questions
+                    </Button>
+                    <Button
+                      onClick={startMockInterview}
+                      size="lg"
+                      className="h-11 sm:flex-1 font-black bg-indigo-600 hover:bg-indigo-700 text-white shadow-xl text-xs sm:text-sm"
+                      disabled={isStarting || !selectedCategory}
+                    >
+                      {isStarting ? <RefreshCw className="w-4 h-4 animate-spin mr-2" /> : <Play className="w-4 h-4 mr-2" />}
+                      Begin Mock Interview
+                    </Button>
+                  </div>
                 </CardContent>
               </Card>
 
-              <Card className="border-2 border-slate-500/10 shadow-xl">
-                <CardHeader className="bg-muted/10 border-b flex flex-row items-center justify-between gap-2">
-                  <CardTitle className="text-lg font-black text-slate-400">
-                    Verified Question Bank ({questions.length})
-                  </CardTitle>
-                  {questions.some((q) => q.source === "pdf") && (
-                    <Badge className="bg-cyan-500/20 text-cyan-300 border-cyan-500/30 text-[10px]">
-                      PDF Questions Ready
-                    </Badge>
-                  )}
-                </CardHeader>
-                <CardContent className="pt-5 space-y-4">
-                  {/* Custom Question Verify & Recheck Input */}
-                  <div className="flex gap-2">
-                    <Input
-                      value={customVerifyPrompt}
-                      onChange={(e) => setCustomVerifyPrompt(e.target.value)}
-                      placeholder="Paste or type a question to recheck, verify & add cross-question..."
-                      className="text-xs h-9"
-                    />
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={recheckingId === "custom" || !customVerifyPrompt.trim()}
-                      onClick={() => handleRecheckQuestion("custom", customVerifyPrompt, true)}
-                      className="h-9 px-3 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0"
-                    >
-                      {recheckingId === "custom" ? <RefreshCw className="w-3.5 h-3.5 animate-spin mr-1" /> : <ShieldCheck className="w-3.5 h-3.5 mr-1" />}
-                      Verify & Add
-                    </Button>
+              <Card className="border-2 border-slate-500/15 shadow-xl">
+                <CardHeader className="bg-muted/10 border-b p-3.5 sm:p-4 flex flex-row flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CardTitle className="text-base sm:text-lg font-black text-slate-200">
+                      Question Bank ({questions.length})
+                    </CardTitle>
+                    {questions.some((q) => q.source === "pdf") && (
+                      <Badge className="bg-cyan-500/20 text-cyan-300 border-cyan-500/30 text-[10px]">
+                        PDF Ready
+                      </Badge>
+                    )}
                   </div>
 
+                  {/* Flip Deck vs List View Switcher */}
+                  <div className="flex items-center gap-1 bg-background/70 p-0.5 rounded-lg border border-white/10">
+                    <button
+                      type="button"
+                      onClick={() => setBankViewMode("flip")}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold flex items-center gap-1 transition-all ${
+                        bankViewMode === "flip" ? "bg-indigo-600 text-white" : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <Layers className="w-3 h-3" /> Flip Cards
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBankViewMode("list")}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-all ${
+                        bankViewMode === "list" ? "bg-indigo-600 text-white" : "text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      List
+                    </button>
+                  </div>
+                </CardHeader>
+
+                <CardContent className="p-3.5 sm:p-5 space-y-3.5">
                   {questions.length === 0 ? (
-                    <p className="text-sm text-muted-foreground font-bold">No questions loaded.</p>
-                  ) : (
-                    <div className="space-y-3 max-h-[340px] overflow-y-auto pr-1">
-                      {questions.slice(0, 6).map((q) => (
-                        <div key={q._id} className="border rounded-xl p-3 space-y-2 hover:bg-muted/20 transition-all">
-                          <div className="flex items-start justify-between gap-2">
-                            <p className="text-xs sm:text-sm font-bold leading-snug flex-1">{q.prompt}</p>
+                    <div className="py-10 text-center space-y-2.5 border-2 border-dashed border-indigo-500/20 rounded-2xl px-4">
+                      <Layers className="w-8 h-8 text-indigo-400 mx-auto opacity-80" />
+                      <p className="text-sm font-black text-foreground">
+                        {selectedCategory
+                          ? `No ${selectedCategory} questions yet`
+                          : "Select a Topic to Auto-Fill Questions"}
+                      </p>
+                      <p className="text-xs text-muted-foreground max-w-sm mx-auto">
+                        {selectedCategory
+                          ? `Click "Auto-Fill ${generateCount} Questions" to generate ${selectedDifficulty} ${questionStyle.replace("_", " ")} cards for ${selectedCategory}.`
+                          : "Pick a Topic & Question Option on the left (or tap a Quick Topic Preset) to load your interactive flip cards."}
+                      </p>
+                    </div>
+                  ) : bankViewMode === "flip" ? (
+                    /* --- Interactive 3D Flipping Flashcard Deck --- */
+                    (() => {
+                      const safeIdx = Math.min(flipCardIndex, questions.length - 1)
+                      const activeQ = questions[safeIdx]
+                      return (
+                        <div className="space-y-3">
+                          <div
+                            onClick={() => setIsMainCardFlipped((v) => !v)}
+                            className="cursor-pointer select-none [perspective:1200px]"
+                          >
+                            <div
+                              className={`relative min-h-[220px] sm:min-h-[240px] w-full transition-transform duration-500 [transform-style:preserve-3d] ${
+                                isMainCardFlipped ? "[transform:rotateY(180deg)]" : ""
+                              }`}
+                            >
+                              {/* FRONT FACE */}
+                              <div className="absolute inset-0 [backface-visibility:hidden] rounded-2xl border-2 border-indigo-500/30 bg-gradient-to-br from-slate-900/95 via-indigo-950/35 to-slate-950/95 p-4 sm:p-5 flex flex-col justify-between shadow-xl">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap gap-1.5 items-center">
+                                    <Badge className="bg-slate-500/20 text-slate-300 text-[10px]">{activeQ.category}</Badge>
+                                    <Badge className={`${difficultyColors[activeQ.difficulty] || "bg-indigo-500"} text-white text-[10px]`}>
+                                      {activeQ.difficulty}
+                                    </Badge>
+                                    {activeQ.source === "pdf" && (
+                                      <Badge className="bg-cyan-500/20 text-cyan-300 text-[10px]">From PDF</Badge>
+                                    )}
+                                    {activeQ.verificationStatus === "verified" && (
+                                      <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px]">
+                                        <ShieldCheck className="w-3 h-3 mr-1" /> {activeQ.verificationScore ? `${activeQ.verificationScore}%` : "Verified"}
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <span className="text-[11px] font-mono text-muted-foreground">
+                                    #{safeIdx + 1}/{questions.length}
+                                  </span>
+                                </div>
+
+                                <p className="text-sm sm:text-base font-black text-white leading-relaxed my-3 line-clamp-4">
+                                  {activeQ.prompt}
+                                </p>
+
+                                <div className="flex items-center justify-between text-[11px] text-indigo-300 font-bold pt-2 border-t border-white/10">
+                                  <span className="flex items-center gap-1.5">
+                                    <RotateCw className="w-3.5 h-3.5" /> Tap card to flip for Cross-Q &amp; Key Points
+                                  </span>
+                                  <span>Front</span>
+                                </div>
+                              </div>
+
+                              {/* BACK FACE */}
+                              <div className="absolute inset-0 [backface-visibility:hidden] [transform:rotateY(180deg)] rounded-2xl border-2 border-cyan-500/40 bg-gradient-to-br from-slate-950 via-cyan-950/35 to-indigo-950/40 p-4 sm:p-5 flex flex-col justify-between shadow-xl overflow-y-auto">
+                                <div className="space-y-2.5">
+                                  <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
+                                    <span className="text-[11px] font-black uppercase tracking-wider text-cyan-300">
+                                      Cross-Question &amp; Verification
+                                    </span>
+                                    <span className="text-[10px] font-bold text-cyan-400 flex items-center gap-1">
+                                      <RotateCw className="w-3 h-3" /> Back
+                                    </span>
+                                  </div>
+
+                                  {activeQ.crossQuestion ? (
+                                    <p className="text-xs text-amber-200 bg-amber-500/10 border border-amber-500/25 rounded-lg p-2.5 leading-relaxed">
+                                      <strong className="text-amber-400">Cross-Q:</strong> {activeQ.crossQuestion}
+                                    </p>
+                                  ) : (
+                                    <p className="text-xs text-muted-foreground italic">
+                                      No cross-question generated yet — click Recheck below to generate one.
+                                    </p>
+                                  )}
+
+                                  {activeQ.expectedKeyPoints && activeQ.expectedKeyPoints.length > 0 && (
+                                    <div className="text-[11px] text-emerald-200/90 space-y-1">
+                                      <span className="font-black uppercase text-[10px] text-emerald-400">Expected Key Points:</span>
+                                      <p className="leading-snug">{activeQ.expectedKeyPoints.slice(0, 3).join(" • ")}</p>
+                                    </div>
+                                  )}
+
+                                  {activeQ.recheckNotes && (
+                                    <p className="text-[11px] text-slate-300/80 leading-snug">{activeQ.recheckNotes}</p>
+                                  )}
+                                </div>
+
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="flex flex-wrap items-center justify-between gap-2 pt-2 mt-2 border-t border-white/10"
+                                >
+                                  <div className="flex items-center gap-1.5">
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={recheckingId === activeQ._id}
+                                      onClick={() => handleRecheckQuestion(activeQ._id, activeQ.prompt, false)}
+                                      className="h-7 px-2.5 text-[11px] font-bold border-cyan-500/40 text-cyan-300"
+                                    >
+                                      {recheckingId === activeQ._id ? (
+                                        <RefreshCw className="w-3 h-3 animate-spin mr-1" />
+                                      ) : (
+                                        <SearchCheck className="w-3 h-3 mr-1" />
+                                      )}
+                                      Recheck
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="outline"
+                                      onClick={() => {
+                                        setChatInput(`Practice this interview question with me: "${activeQ.prompt}"`)
+                                        setActiveTab("chat")
+                                      }}
+                                      className="h-7 px-2.5 text-[11px] font-bold border-purple-500/40 text-purple-300"
+                                    >
+                                      <MessageSquare className="w-3 h-3 mr-1" /> Coach Chat
+                                    </Button>
+                                  </div>
+                                  <span className="text-[10px] text-cyan-300 font-bold">Tap card to flip front</span>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Deck Controls */}
+                          <div className="flex items-center justify-between gap-2">
                             <Button
                               type="button"
                               size="sm"
                               variant="outline"
-                              disabled={recheckingId === q._id}
-                              onClick={() => handleRecheckQuestion(q._id, q.prompt, false)}
-                              className="h-7 px-2 text-[10px] font-bold border-cyan-500/30 text-cyan-400 shrink-0"
+                              onClick={() => {
+                                setIsMainCardFlipped(false)
+                                setFlipCardIndex((i) => (i - 1 + questions.length) % questions.length)
+                              }}
+                              className="h-8 px-3 text-xs font-bold gap-1"
                             >
-                              {recheckingId === q._id ? (
-                                <RefreshCw className="w-3 h-3 animate-spin mr-1" />
-                              ) : (
-                                <SearchCheck className="w-3 h-3 mr-1" />
-                              )}
-                              Recheck
+                              <ChevronLeft className="w-3.5 h-3.5" /> Prev
+                            </Button>
+
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setIsMainCardFlipped((v) => !v)}
+                              className="h-8 px-3 text-xs font-black text-indigo-400 gap-1.5"
+                            >
+                              <RotateCw className="w-3.5 h-3.5" /> {isMainCardFlipped ? "Show Question" : "Flip Answer / Cross-Q"}
+                            </Button>
+
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                setIsMainCardFlipped(false)
+                                setFlipCardIndex((i) => (i + 1) % questions.length)
+                              }}
+                              className="h-8 px-3 text-xs font-bold gap-1"
+                            >
+                              Next <ChevronRight className="w-3.5 h-3.5" />
                             </Button>
                           </div>
-                          <div className="flex flex-wrap gap-1.5 items-center">
-                            <Badge className="bg-slate-500/20 text-slate-300 text-[10px]">{q.category}</Badge>
-                            <Badge className={`${difficultyColors[q.difficulty] || "bg-indigo-500"} text-white text-[10px]`}>
-                              {q.difficulty}
-                            </Badge>
-                            {q.source === "pdf" && (
-                              <Badge className="bg-cyan-500/20 text-cyan-300 text-[10px]">From PDF</Badge>
-                            )}
-                            {q.verificationStatus === "verified" && (
-                              <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px]">
-                                <ShieldCheck className="w-3 h-3 mr-1" /> Verified {q.verificationScore ? `${q.verificationScore}%` : ""}
-                              </Badge>
+                        </div>
+                      )
+                    })()
+                  ) : (
+                    /* --- Compact Flippable List View --- */
+                    <div className="space-y-2.5 max-h-[300px] overflow-y-auto pr-1">
+                      {questions.slice(0, 8).map((q) => {
+                        const isFlipped = flippedCardIds.has(q._id)
+                        return (
+                          <div
+                            key={q._id}
+                            onClick={() =>
+                              setFlippedCardIds((prev) => {
+                                const next = new Set(prev)
+                                if (next.has(q._id)) next.delete(q._id)
+                                else next.add(q._id)
+                                return next
+                              })
+                            }
+                            className="border rounded-xl p-3 space-y-2 cursor-pointer hover:border-indigo-500/40 hover:bg-muted/20 transition-all"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="text-xs sm:text-sm font-bold leading-snug flex-1">{q.prompt}</p>
+                              <span className="text-[10px] font-bold text-indigo-400 flex items-center gap-1 shrink-0">
+                                <RotateCw className="w-3 h-3" /> {isFlipped ? "Front" : "Flip"}
+                              </span>
+                            </div>
+
+                            {!isFlipped ? (
+                              <div className="flex flex-wrap gap-1.5 items-center">
+                                <Badge className="bg-slate-500/20 text-slate-300 text-[10px]">{q.category}</Badge>
+                                <Badge className={`${difficultyColors[q.difficulty] || "bg-indigo-500"} text-white text-[10px]`}>
+                                  {q.difficulty}
+                                </Badge>
+                                {q.verificationStatus === "verified" && (
+                                  <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px]">
+                                    <ShieldCheck className="w-3 h-3 mr-1" /> {q.verificationScore ? `${q.verificationScore}%` : "Verified"}
+                                  </Badge>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="space-y-2 pt-1 border-t border-white/10 animate-in fade-in duration-200" onClick={(e) => e.stopPropagation()}>
+                                {q.crossQuestion && (
+                                  <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-1.5">
+                                    <strong>Cross-Q:</strong> {q.crossQuestion}
+                                  </p>
+                                )}
+                                {q.recheckNotes && <p className="text-[10px] text-muted-foreground">{q.recheckNotes}</p>}
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={recheckingId === q._id}
+                                  onClick={() => handleRecheckQuestion(q._id, q.prompt, false)}
+                                  className="h-7 px-2 text-[10px] font-bold border-cyan-500/30 text-cyan-400"
+                                >
+                                  {recheckingId === q._id ? <RefreshCw className="w-3 h-3 animate-spin mr-1" /> : <SearchCheck className="w-3 h-3 mr-1" />}
+                                  Recheck
+                                </Button>
+                              </div>
                             )}
                           </div>
-                          {q.crossQuestion && (
-                            <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-1.5">
-                              <strong>Cross-Q:</strong> {q.crossQuestion}
-                            </p>
-                          )}
-                          {q.recheckNotes && (
-                            <p className="text-[10px] text-muted-foreground">{q.recheckNotes}</p>
-                          )}
-                        </div>
-                      ))}
+                        )
+                      })}
                     </div>
                   )}
-                  <div className="pt-2 flex gap-2 items-center border-t">
-                    <input
-                      type="number"
-                      min={1}
-                      max={50}
-                      value={generateCount}
-                      onChange={(e) => setGenerateCount(Number(e.target.value || 1))}
-                      className="w-20 p-2 border rounded-md font-bold"
-                    />
-                    <label className="flex items-center gap-2 text-sm text-muted-foreground">
-                      <input type="checkbox" checked={personalize} onChange={(e) => setPersonalize(e.target.checked)} /> AI Generate
-                    </label>
-                    <Button onClick={handleGenerateQuestions} className="ml-auto">Generate</Button>
+
+                  {/* Folded Quick Tools (Verify Custom Question & AI Generator) */}
+                  <div className="pt-2 border-t border-white/10 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowCustomVerifyBox((v) => !v)}
+                        className="text-xs font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        <span>{showCustomVerifyBox ? "Hide Custom Verify" : "Verify Custom Question"}</span>
+                        {showCustomVerifyBox ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowAiGeneratorBar((v) => !v)}
+                        className="text-xs font-bold text-indigo-400 hover:text-indigo-300 flex items-center gap-1"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>{showAiGeneratorBar ? "Hide AI Generate" : "AI Generate More"}</span>
+                        {showAiGeneratorBar ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                      </button>
+                    </div>
+
+                    {showCustomVerifyBox && (
+                      <div className="flex flex-col sm:flex-row gap-2 animate-in fade-in duration-200">
+                        <Input
+                          value={customVerifyPrompt}
+                          onChange={(e) => setCustomVerifyPrompt(e.target.value)}
+                          placeholder="Paste or type a question to verify & add cross-question..."
+                          className="text-xs h-9 flex-1"
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={recheckingId === "custom" || !customVerifyPrompt.trim()}
+                          onClick={() => handleRecheckQuestion("custom", customVerifyPrompt, true)}
+                          className="h-9 px-3 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0"
+                        >
+                          {recheckingId === "custom" ? <RefreshCw className="w-3.5 h-3.5 animate-spin mr-1" /> : <ShieldCheck className="w-3.5 h-3.5 mr-1" />}
+                          Verify &amp; Add
+                        </Button>
+                      </div>
+                    )}
+
+                    {showAiGeneratorBar && (
+                      <div className="flex flex-wrap gap-2 items-center pt-1 animate-in fade-in duration-200">
+                        <input
+                          type="number"
+                          min={1}
+                          max={10}
+                          value={generateCount}
+                          onChange={(e) => setGenerateCount(Number(e.target.value || 1))}
+                          className="w-16 p-1.5 text-xs border rounded-md font-bold bg-background"
+                        />
+                        <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                          <input type="checkbox" checked={personalize} onChange={(e) => setPersonalize(e.target.checked)} /> Personalized
+                        </label>
+                        <Button
+                          onClick={() => handleGenerateQuestions()}
+                          disabled={!selectedCategory || isGeneratingQuestions}
+                          size="sm"
+                          className="ml-auto h-8 text-xs font-bold"
+                        >
+                          {isGeneratingQuestions ? "Generating..." : "Generate"}
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 </CardContent>
               </Card>
@@ -1286,7 +1780,7 @@ export function InterviewPrepWorkspace() {
 
       {/* --- AI COACH CHAT (Real OpenAI) --- */}
       {activeTab === "chat" && !mockInterview && (
-        <Card className="border-2 border-purple-500/20 shadow-2xl max-w-4xl mx-auto h-[600px] flex flex-col">
+        <Card className="border-2 border-purple-500/20 shadow-2xl max-w-4xl mx-auto h-[480px] sm:h-[580px] flex flex-col">
           <CardHeader className="bg-purple-500/10 border-b flex flex-row items-center gap-3">
             <div className="p-2 bg-purple-500/20 rounded-lg text-purple-600"><Bot className="w-6 h-6" /></div>
             <div className="flex-1">
@@ -1355,75 +1849,83 @@ export function InterviewPrepWorkspace() {
         </Card>
       )}
 
-      {/* --- LIVE VOICE CALL (Google Gemini + Web Speech API + Text Fallback) --- */}
+      {/* --- LIVE VOICE CALL (Professional, Natural 1-on-1 Voice Conversation + 10h Rate Limit) --- */}
       {activeTab === "voice" && !mockInterview && (
-        <Card className={`border-4 shadow-2xl max-w-3xl mx-auto transition-colors duration-500 ${isCalling ? "border-green-500 bg-background" : "border-slate-300 dark:border-slate-800"}`}>
-          <CardHeader className="text-center py-8 space-y-4">
-            <div className="mx-auto w-28 h-28 rounded-full flex items-center justify-center relative shadow-xl bg-muted border-4 border-background">
-              {isCalling && (
-                <>
-                  <div className={`absolute inset-0 rounded-full border-4 border-green-500 animate-ping opacity-25`} />
-                  <div className={`absolute inset-0 rounded-full border-4 border-emerald-400 animate-ping opacity-15 delay-300`} />
-                </>
-              )}
-              {isAiSpeaking ? (
-                <Volume2 className="w-12 h-12 text-emerald-500 animate-pulse" />
-              ) : isListening ? (
-                <Mic className="w-12 h-12 text-indigo-500 animate-bounce" />
-              ) : (
-                <PhoneCall className={`w-12 h-12 ${isCalling ? "text-green-500 animate-pulse" : "text-muted-foreground"}`} />
-              )}
-            </div>
-
-            <div>
-              <CardTitle className="text-3xl font-black">AI Voice Interviewer</CardTitle>
-              <CardDescription className="text-md mt-1 font-bold uppercase tracking-widest text-muted-foreground">
-                {isCalling ? `CONNECTED • ${formatDuration(callDuration)}` : "High-Probability Mock Interview"}
-              </CardDescription>
-
-              <div className="flex flex-wrap justify-center gap-2 mt-2">
-                <Badge className="bg-emerald-600 text-white text-[11px] font-semibold">
-                  {isCalling ? "LIVE SCREENING" : "Google Gemini Voice"}
-                </Badge>
-                <Badge variant="outline" className="text-[11px] font-bold">
-                  {selectedCategory} • {selectedDifficulty}
-                </Badge>
-                {isCalling && (
-                  <Badge className={`text-[11px] font-bold ${isAiSpeaking ? "bg-amber-500 text-black" : isListening ? "bg-indigo-500 text-white animate-pulse" : isAiThinking ? "bg-purple-600 text-white" : "bg-muted text-foreground"}`}>
-                    {isAiSpeaking ? "AI Interviewer Speaking" : isListening ? "Listening to You..." : isAiThinking ? "Evaluating Answer..." : "Ready for Response"}
-                  </Badge>
-                )}
+        <Card className={`border-2 shadow-2xl max-w-2xl mx-auto transition-colors duration-300 overflow-hidden ${isCalling ? "border-emerald-500/50 bg-background" : "border-white/10 bg-slate-950/70"}`}>
+          {/* Clean Professional Header */}
+          <CardHeader className="p-4 sm:p-5 border-b border-white/10 bg-muted/10">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 border ${
+                  isCalling
+                    ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-400"
+                    : "bg-indigo-500/15 border-indigo-500/30 text-indigo-400"
+                }`}>
+                  {isAiSpeaking ? (
+                    <Volume2 className="w-5 h-5 animate-pulse" />
+                  ) : isListening ? (
+                    <Mic className="w-5 h-5 text-indigo-400 animate-pulse" />
+                  ) : (
+                    <PhoneCall className="w-5 h-5" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <CardTitle className="text-base sm:text-lg font-black text-white truncate">
+                    AI Voice Interviewer
+                  </CardTitle>
+                  <CardDescription className="text-xs flex items-center gap-2 flex-wrap">
+                    <span>{isCalling ? `Live Call • ${formatDuration(callDuration)}` : `${selectedCategory || "Basics"} • ${selectedDifficulty}`}</span>
+                    {isCalling && (
+                      <span className="text-emerald-400 font-bold">
+                        • {isAiSpeaking ? "Speaking" : isListening ? "Listening" : isAiThinking ? "Thinking..." : "Connected"}
+                      </span>
+                    )}
+                  </CardDescription>
+                </div>
               </div>
+
+              {/* 10-Hour Auto-Refresh Rate Limit Indicator */}
+              {voiceQuota && (
+                <div className={`text-[11px] font-bold px-2.5 py-1 rounded-full border shrink-0 ${
+                  voiceQuota.remaining <= 0
+                    ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
+                    : voiceQuota.remaining <= 4
+                    ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
+                    : "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                }`}>
+                  {voiceQuota.remaining}/{voiceQuota.limit} turns • Resets {formatResetRemaining(voiceQuota.resetAt, voiceQuota.resetInSeconds)}
+                </div>
+              )}
             </div>
           </CardHeader>
 
-          <CardContent className="pb-8 space-y-6">
-            {/* Setup Controls (When not in call) */}
+          <CardContent className="p-4 sm:p-6 space-y-4">
+            {/* Pre-Call Minimal Setup */}
             {!isCalling && (
-              <div className="bg-muted/30 border rounded-2xl p-5 space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="space-y-1.5 text-left">
-                    <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Interview Domain</label>
-                    <Select value={selectedCategory} onValueChange={setSelectedCategory}>
-                      <SelectTrigger className="h-11 font-medium bg-background">
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1 text-left">
+                    <label className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Topic</label>
+                    <Select value={selectedCategory || "Basics"} onValueChange={setSelectedCategory}>
+                      <SelectTrigger className="h-10 font-semibold bg-background text-xs sm:text-sm">
                         <SelectValue placeholder="Select topic" />
                       </SelectTrigger>
                       <SelectContent>
-                        {categories.map(c => (
+                        {categories.map((c) => (
                           <SelectItem key={c} value={c}>{c}</SelectItem>
                         ))}
                       </SelectContent>
                     </Select>
                   </div>
 
-                  <div className="space-y-1.5 text-left">
-                    <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Target Seniority / Level</label>
+                  <div className="space-y-1 text-left">
+                    <label className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Level</label>
                     <Select value={selectedDifficulty} onValueChange={setSelectedDifficulty}>
-                      <SelectTrigger className="h-11 font-medium bg-background">
+                      <SelectTrigger className="h-10 font-semibold bg-background text-xs sm:text-sm">
                         <SelectValue placeholder="Select level" />
                       </SelectTrigger>
                       <SelectContent>
-                        {difficulties.map(d => (
+                        {difficulties.map((d) => (
                           <SelectItem key={d} value={d}>{d}</SelectItem>
                         ))}
                       </SelectContent>
@@ -1431,240 +1933,175 @@ export function InterviewPrepWorkspace() {
                   </div>
                 </div>
 
-                {/* High Probability Topic Quick Picks */}
-                <div className="space-y-1.5 text-left pt-2 border-t">
-                  <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">FAANG High-Probability Quick Topics</span>
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    {HIGH_PROB_TOPICS.map((topic, i) => (
-                      <button
-                        key={i}
-                        type="button"
-                        onClick={() => {
-                          setSelectedCategory(topic.category)
-                          setSelectedDifficulty(topic.difficulty)
-                        }}
-                        className={`text-xs px-2.5 py-1.5 rounded-lg border font-medium transition-all ${
-                          selectedCategory === topic.category && selectedDifficulty === topic.difficulty
-                            ? "bg-primary text-primary-foreground border-primary shadow-sm"
-                            : "bg-background hover:bg-muted text-muted-foreground hover:text-foreground"
-                        }`}
-                      >
-                        {topic.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Auto-listen toggle */}
-                <div className="flex items-center justify-between pt-2 border-t text-xs">
-                  <span className="text-muted-foreground font-medium">Auto-listen when interviewer finishes question</span>
+                {/* Folded More Options (Quick Topics & Auto-Listen) */}
+                <div className="border-t border-white/10 pt-2">
                   <button
                     type="button"
-                    onClick={() => setAutoListen(!autoListen)}
-                    className={`px-3 py-1 rounded-full font-bold transition-all ${autoListen ? "bg-emerald-600 text-white" : "bg-muted text-muted-foreground"}`}
+                    onClick={() => setShowVoiceOptions((v) => !v)}
+                    className="text-xs font-bold text-indigo-400 hover:text-indigo-300 flex items-center gap-1"
                   >
-                    {autoListen ? "Enabled" : "Manual Click"}
+                    <span>{showVoiceOptions ? "Hide Options" : "Quick Topics & Mic Settings"}</span>
+                    {showVoiceOptions ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                   </button>
+
+                  {showVoiceOptions && (
+                    <div className="pt-3 space-y-3 animate-in fade-in duration-200">
+                      <div className="flex flex-wrap gap-1.5">
+                        {HIGH_PROB_TOPICS.slice(0, 6).map((topic, i) => (
+                          <button
+                            key={i}
+                            type="button"
+                            onClick={() => {
+                              setSelectedCategory(topic.category)
+                              setSelectedDifficulty(topic.difficulty)
+                            }}
+                            className={`text-[11px] px-2.5 py-1 rounded-lg border font-medium transition-all ${
+                              selectedCategory === topic.category && selectedDifficulty === topic.difficulty
+                                ? "bg-indigo-600 text-white border-indigo-500"
+                                : "bg-background hover:bg-muted text-muted-foreground hover:text-foreground"
+                            }`}
+                          >
+                            {topic.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center justify-between text-xs pt-1 border-t border-white/10">
+                        <span className="text-muted-foreground">Auto-listen after interviewer speaks</span>
+                        <button
+                          type="button"
+                          onClick={() => setAutoListen(!autoListen)}
+                          className={`px-2.5 py-1 rounded-full font-bold text-[11px] ${autoListen ? "bg-emerald-600 text-white" : "bg-muted text-muted-foreground"}`}
+                        >
+                          {autoListen ? "Auto" : "Manual"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
 
-            {/* AI Question & Response Display */}
-            <div className="min-h-28 bg-muted/20 rounded-2xl p-5 flex flex-col items-center justify-center border-2 border-dashed relative">
-              {isAiThinking && (
-                <div className="flex gap-2 items-center py-4">
-                  <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-bounce" />
-                  <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-bounce delay-100" />
-                  <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-bounce delay-200" />
-                  <span className="ml-2 text-sm text-muted-foreground font-semibold">AI Interviewer evaluating response...</span>
-                </div>
-              )}
+            {/* Natural 1-on-1 Conversation Thread (During Call) */}
+            {isCalling ? (
+              <div className="space-y-3">
+                <div
+                  ref={voiceScrollRef}
+                  className="bg-muted/20 border border-white/10 rounded-2xl p-3.5 sm:p-4 max-h-[300px] sm:max-h-[340px] overflow-y-auto space-y-3"
+                >
+                  {voiceConvHistory.map((msg, i) => (
+                    <div key={i} className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}>
+                      <div
+                        className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm leading-relaxed ${
+                          msg.role === "user"
+                            ? "bg-indigo-600 text-white rounded-br-sm"
+                            : "bg-slate-900 border border-white/10 text-slate-100 rounded-bl-sm"
+                        }`}
+                      >
+                        <span className="text-[10px] font-bold uppercase tracking-wider opacity-70 block mb-0.5">
+                          {msg.role === "user" ? "You" : "Interviewer"}
+                        </span>
+                        {msg.content}
+                      </div>
+                    </div>
+                  ))}
 
-              {!isAiThinking && isCalling && aiVoiceResponse && (
-                <div className="text-center space-y-2 animate-in fade-in zoom-in w-full">
-                  <div className="flex items-center justify-center gap-2 flex-wrap">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-                      {isAiSpeaking ? "🔊 Interviewer is speaking..." : "Current Cross-Question / Feedback"}
-                    </span>
-                    {voiceVerdict?.verdict && (
-                      <Badge className={`text-[10px] ${
+                  {isAiThinking && (
+                    <div className="flex justify-start">
+                      <div className="bg-slate-900 border border-white/10 rounded-2xl px-3.5 py-2.5 text-xs text-muted-foreground flex items-center gap-2">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+                        <span>Thinking...</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {voiceVerdict?.factCheckNote && (
+                  <div className="text-[11px] text-cyan-300/90 bg-cyan-500/10 border border-cyan-500/20 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                    <span>{voiceVerdict.factCheckNote}</span>
+                    {voiceVerdict.verdict && (
+                      <Badge className={`text-[10px] shrink-0 ${
                         voiceVerdict.verdict === "verified"
                           ? "bg-emerald-600 text-white"
                           : voiceVerdict.verdict === "needs_correction"
                           ? "bg-rose-600 text-white"
                           : "bg-amber-500 text-black"
                       }`}>
-                        {voiceVerdict.verdict === "verified" ? "Verified" : voiceVerdict.verdict === "needs_correction" ? "Needs Correction" : "Partial / Follow-Up"}
+                        {voiceVerdict.verdict === "verified" ? "Accurate" : voiceVerdict.verdict === "needs_correction" ? "Needs Fix" : "Follow-Up"}
                       </Badge>
                     )}
                   </div>
-                  <p className="font-semibold text-foreground text-lg leading-relaxed">{aiVoiceResponse}</p>
-                  {voiceVerdict?.factCheckNote && (
-                    <p className="text-xs text-cyan-300 bg-cyan-500/10 border border-cyan-500/20 rounded-lg px-3 py-1.5 inline-block">
-                      <strong>Verification Check:</strong> {voiceVerdict.factCheckNote}
-                    </p>
-                  )}
-                </div>
-              )}
+                )}
 
-              {!isCalling && (
-                <div className="text-center py-2 space-y-1">
-                  <p className="font-semibold text-base text-foreground">Select your topic above & press the green button to call</p>
-                  <p className="text-xs text-muted-foreground">Simulates a high-stakes FAANG technical interview with real-time audio evaluation.</p>
-                </div>
-              )}
-            </div>
-
-            {/* Error Message */}
-            {voiceError && (
-              <div className="flex items-center gap-2 text-red-500 bg-red-500/10 border border-red-500/20 rounded-xl p-3">
-                <AlertCircle className="w-4 h-4 flex-shrink-0" />
-                <span className="text-xs font-semibold">{voiceError}</span>
-              </div>
-            )}
-
-            {/* Active Voice Controls */}
-            <div className="flex justify-center items-center gap-6">
-              {isCalling && (
-                <Button
-                  onClick={toggleMic}
-                  variant={isListening ? "default" : "outline"}
-                  size="lg"
-                  className={`w-20 h-20 rounded-full shadow-xl transition-all ${
-                    isListening
-                      ? "bg-indigo-600 hover:bg-indigo-700 text-white animate-pulse ring-4 ring-indigo-300"
-                      : "border-2 border-indigo-400/50 hover:bg-indigo-50 dark:hover:bg-indigo-950"
-                  }`}
-                  disabled={isAiThinking}
-                  title={isListening ? "Mute Microphone" : "Unmute / Speak"}
-                >
-                  {isListening ? <Mic className="w-8 h-8" /> : <MicOff className="w-8 h-8 text-indigo-500" />}
-                </Button>
-              )}
-
-              <Button
-                onClick={isCalling ? endVoiceCall : startVoiceCall}
-                size="lg"
-                className={`w-20 h-20 rounded-full shadow-xl transition-all ${
-                  isCalling
-                    ? "bg-red-600 hover:bg-red-700 text-white ring-4 ring-red-300"
-                    : "bg-emerald-600 hover:bg-emerald-700 text-white ring-4 ring-emerald-300 hover:scale-105"
-                }`}
-                title={isCalling ? "End Mock Interview Call" : "Start Mock Interview Call"}
-              >
-                {isCalling ? <PhoneOff className="w-8 h-8" /> : <PhoneCall className="w-8 h-8" />}
-              </Button>
-            </div>
-
-            {isListening && (
-              <p className="text-center text-sm font-bold text-indigo-500 animate-pulse">
-                🎤 Listening... Speak your technical explanation now
-              </p>
-            )}
-
-            {/* In-Call Text Input Fallback (for noisy environments or mobile browsers) */}
-            {isCalling && (
-              <div className="space-y-2 pt-2">
-                <div className="flex gap-2">
-                  <Input
-                    value={voiceInputText}
-                    onChange={(e) => setVoiceInputText(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && handleSendVoiceTextInput()}
-                    placeholder="Type your response here if in a noisy room..."
-                    disabled={isAiThinking}
-                    className="h-11 font-medium bg-background border-2"
-                  />
-                  <Button
-                    onClick={handleSendVoiceTextInput}
-                    disabled={isAiThinking || !voiceInputText.trim()}
-                    className="h-11 px-5 bg-emerald-600 hover:bg-emerald-700 text-white"
-                  >
-                    <Send className="w-4 h-4 mr-1" /> Send
-                  </Button>
-                </div>
-
-                {/* Quick Assistance Chips during interview */}
-                <div className="flex flex-wrap gap-2 justify-center pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setVoiceInputText("Could you please repeat or clarify the question?")
-                    }}
-                    className="text-[11px] px-2.5 py-1 rounded-full border bg-muted/40 hover:bg-muted text-muted-foreground"
-                  >
-                    Repeat Question
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setVoiceInputText("Could you provide a small hint or clarify the constraints?")
-                    }}
-                    className="text-[11px] px-2.5 py-1 rounded-full border bg-muted/40 hover:bg-muted text-muted-foreground"
-                  >
-                    Request Hint
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const targetText = voiceTranscript || "Please verify and cross-question my previous explanation carefully."
-                      sendVoiceMessage(targetText, "verify")
-                    }}
-                    className="text-[11px] px-2.5 py-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-300 font-bold"
-                  >
-                    Verify & Cross-Question
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setVoiceInputText("Let's analyze the time and space complexity first.")
-                    }}
-                    className="text-[11px] px-2.5 py-1 rounded-full border bg-muted/40 hover:bg-muted text-muted-foreground"
-                  >
-                    Discuss Big-O
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* User transcript badge */}
-            {voiceTranscript && !isListening && (
-              <div className="bg-indigo-500/10 p-3.5 rounded-xl border border-indigo-500/20 text-center text-indigo-700 dark:text-indigo-300 font-medium text-sm">
-                <span className="text-[10px] text-muted-foreground block mb-0.5 uppercase tracking-wider font-bold">Your Last Answer:</span>
-                "{voiceTranscript}"
-              </div>
-            )}
-
-            {/* Conversation Log */}
-            {isCalling && voiceConvHistory.length > 1 && (
-              <div className="border rounded-xl overflow-hidden text-left">
-                <div className="bg-muted/40 px-4 py-2 border-b flex items-center justify-between">
-                  <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Interview Transcript Log</span>
-                  <span className="text-[11px] text-muted-foreground">{voiceConvHistory.length} turns</span>
-                </div>
-                <div className="max-h-48 overflow-y-auto p-3 space-y-2.5">
-                  {voiceConvHistory.map((msg, i) => (
-                    <div
-                      key={i}
-                      className={`text-xs p-2.5 rounded-xl ${
-                        msg.role === "user"
-                          ? "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 ml-6"
-                          : "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 mr-6"
+                {/* Natural Reply Bar (Mic + Text + End Call) */}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
+                  <div className="flex items-center gap-2 flex-1">
+                    <Button
+                      onClick={toggleMic}
+                      variant={isListening ? "default" : "outline"}
+                      size="icon"
+                      disabled={isAiThinking || Boolean(voiceQuota && voiceQuota.remaining <= 0)}
+                      className={`h-11 w-11 rounded-full shrink-0 ${
+                        isListening ? "bg-indigo-600 hover:bg-indigo-700 text-white animate-pulse" : "border-white/20"
                       }`}
+                      title={isListening ? "Stop Listening" : "Speak Answer"}
                     >
-                      <span className="font-bold block mb-1">
-                        {msg.role === "user" ? "Candidate (You)" : "AI Interviewer"}
-                      </span>
-                      {msg.content}
-                    </div>
-                  ))}
+                      {isListening ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5 text-indigo-400" />}
+                    </Button>
+
+                    <Input
+                      value={voiceInputText}
+                      onChange={(e) => setVoiceInputText(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && handleSendVoiceTextInput()}
+                      placeholder={isListening ? "Listening..." : "Speak or type your reply naturally..."}
+                      disabled={isAiThinking || Boolean(voiceQuota && voiceQuota.remaining <= 0)}
+                      className="h-11 text-xs sm:text-sm bg-background border-2 rounded-xl"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2 justify-end">
+                    <Button
+                      onClick={handleSendVoiceTextInput}
+                      disabled={isAiThinking || !voiceInputText.trim() || Boolean(voiceQuota && voiceQuota.remaining <= 0)}
+                      className="h-11 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex-1 sm:flex-initial"
+                    >
+                      <Send className="w-4 h-4 mr-1.5" /> Reply
+                    </Button>
+                    <Button
+                      onClick={endVoiceCall}
+                      variant="destructive"
+                      className="h-11 px-4 font-bold text-xs rounded-xl"
+                    >
+                      <PhoneOff className="w-4 h-4 mr-1.5" /> End
+                    </Button>
+                  </div>
                 </div>
+              </div>
+            ) : (
+              /* Pre-Call Start Button */
+              <div className="pt-1 text-center space-y-2.5">
+                <Button
+                  onClick={startVoiceCall}
+                  disabled={Boolean(voiceQuota && voiceQuota.remaining <= 0 && Date.now() < voiceQuota.resetAt)}
+                  className="w-full sm:w-auto px-8 h-12 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-sm shadow-lg gap-2 disabled:opacity-50"
+                >
+                  <PhoneCall className="w-4 h-4" />
+                  {voiceQuota && voiceQuota.remaining <= 0 && Date.now() < voiceQuota.resetAt
+                    ? `Limit Reached • Refreshes in ${formatResetRemaining(voiceQuota.resetAt)}`
+                    : "Start Voice Conversation"}
+                </Button>
+                <p className="text-[11px] text-muted-foreground">
+                  Up to {voiceQuota?.limit ?? 15} conversational turns every 10 hours • Auto-refreshes after 10h
+                </p>
               </div>
             )}
 
-            {!isCalling && (
-              <p className="text-center text-xs text-muted-foreground font-medium pt-2">
-                Supported on Chrome, Edge, Safari & Mobile • Speech Recognition + Google Gemini + Live Audio & Text
-              </p>
+            {/* Error / Rate Limit Banner */}
+            {voiceError && (
+              <div className="flex items-center gap-2 text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-xl p-3 text-xs font-semibold">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                <span>{voiceError}</span>
+              </div>
             )}
           </CardContent>
         </Card>

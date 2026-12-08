@@ -3,8 +3,10 @@
 import { useEffect, useRef } from "react"
 import * as THREE from "three"
 import { Badge } from "@/components/ui/badge"
+import { buildCharacterGeometryParts } from "@/lib/arena-3d/arenaScene"
+import { arenaSoundManager } from "@/lib/arena-3d/soundManager"
 import { CHARACTERS_3D, type CharacterId } from "@/lib/arena-3d/types"
-import { Check, Shield, Sparkles, Zap } from "lucide-react"
+import { Check, Shield, Sparkles, Volume2, Zap } from "lucide-react"
 
 interface CharacterSelector3DProps {
   selectedId: CharacterId
@@ -40,39 +42,16 @@ export function CharacterSelector3D({ selectedId, onSelect, compact = false }: C
 
     const group = new THREE.Group()
     const primary = new THREE.MeshStandardMaterial({ color: selectedSpec.primaryColor, metalness: 0.5, roughness: 0.3 })
-    const accent = new THREE.MeshStandardMaterial({ color: selectedSpec.accentColor, metalness: 0.55, roughness: 0.25 })
+    const accent = new THREE.MeshStandardMaterial({ color: selectedSpec.accentColor, metalness: 0.6, roughness: 0.25 })
     const visor = new THREE.MeshStandardMaterial({
       color: selectedSpec.emissiveColor,
       emissive: selectedSpec.emissiveColor,
-      emissiveIntensity: 1.6,
+      emissiveIntensity: 1.7,
     })
-    const dark = new THREE.MeshStandardMaterial({ color: "#0f172a", metalness: 0.4, roughness: 0.5 })
+    const dark = new THREE.MeshStandardMaterial({ color: "#0f172a", metalness: 0.45, roughness: 0.48 })
 
-    const torsoW = selectedSpec.id === "titan-vanguard" ? 0.92 : 0.72
-    const torso = new THREE.Mesh(new THREE.BoxGeometry(torsoW, 0.95, 0.46), primary)
-    torso.position.y = 1.32
-    group.add(torso)
-
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.46, 0.46), accent)
-    head.position.y = 2.08
-    group.add(head)
-
-    const visorMesh = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.14, 0.08), visor)
-    visorMesh.position.set(0, 2.08, 0.22)
-    group.add(visorMesh)
-
-    const armX = torsoW / 2 + 0.16
-    for (const side of [-1, 1]) {
-      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.85, 0.22), dark)
-      arm.position.set(side * armX, 1.32, 0)
-      group.add(arm)
-      const glove = new THREE.Mesh(new THREE.BoxGeometry(0.27, 0.27, 0.27), accent)
-      glove.position.set(side * armX, 0.92, 0)
-      group.add(glove)
-      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.85, 0.26), dark)
-      leg.position.set(side * 0.2, 0.45, 0)
-      group.add(leg)
-    }
+    const parts = buildCharacterGeometryParts(selectedSpec, primary, accent, visor, dark)
+    group.add(parts.bodyGroup)
 
     const pedestal = new THREE.Mesh(
       new THREE.CylinderGeometry(1.15, 1.25, 0.14, 32),
@@ -127,7 +106,14 @@ export function CharacterSelector3D({ selectedId, onSelect, compact = false }: C
             <h3 className="text-lg font-black text-white">{selectedSpec.name}</h3>
             <p className="text-xs text-white/60">{selectedSpec.title}</p>
           </div>
-          <Sparkles className="w-5 h-5" style={{ color: selectedSpec.emissiveColor }} />
+          <button
+            type="button"
+            onClick={() => arenaSoundManager.playCharacterSelect(selectedSpec.id)}
+            className="p-2 rounded-xl bg-white/5 border border-white/15 hover:bg-white/10 transition-colors"
+            title="Preview Character Sound"
+          >
+            <Volume2 className="w-4 h-4" style={{ color: selectedSpec.emissiveColor }} />
+          </button>
         </div>
 
         <div ref={previewRef} className="w-full h-52 sm:h-60 my-2" />
@@ -163,7 +149,10 @@ export function CharacterSelector3D({ selectedId, onSelect, compact = false }: C
             <button
               key={char.id}
               type="button"
-              onClick={() => onSelect(char.id)}
+              onClick={() => {
+                arenaSoundManager.playCharacterSelect(char.id)
+                onSelect(char.id)
+              }}
               className={`p-4 rounded-2xl border-2 text-left transition-all relative overflow-hidden ${
                 active
                   ? "border-cyan-400 bg-white/10 shadow-lg shadow-cyan-500/15"

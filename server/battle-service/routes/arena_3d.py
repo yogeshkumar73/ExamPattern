@@ -12,9 +12,11 @@ import string
 import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
+from services.arena_3d_engine import arena_3d_engine
 
 router = APIRouter(prefix="/api/v1/arena-3d", tags=["3D Arena & Voice"])
 
@@ -364,3 +366,92 @@ async def voice_poll_or_stream(roomId: str, peerId: str):
     signals = _VOICE_QUEUES.get(roomId, {}).pop(peerId, [])
     other_peers = [p for pid, p in peers.items() if pid != peerId]
     return {"success": True, "protocol": "FastAPI-Multicast-Voice", "peers": other_peers, "signals": signals}
+
+
+# ── Lightweight Python Player Controller & WebSocket Engine ──────────────────
+
+
+class SoloSessionRequest(BaseModel):
+    userId: str
+    name: str = "Player"
+    characterId: str = "cyber-striker"
+    botCount: int = Field(default=2, ge=1, le=3)
+    rules: RoomRulesInput = Field(default_factory=RoomRulesInput)
+
+
+class PlayerInputRequest(BaseModel):
+    playerId: str
+    ix: float = 0.0
+    iz: float = 0.0
+    yaw: float = 0.0
+    sprint: bool = False
+    block: bool = False
+    seq: int = 0
+    action: Optional[str] = None
+    rotY: Optional[float] = None
+
+
+@router.get("/engine/status")
+async def get_python_engine_status():
+    return {"success": True, **arena_3d_engine.get_stats()}
+
+
+@router.post("/sessions/solo")
+async def create_python_solo_session(req: SoloSessionRequest):
+    room_id, player_id, room_snap = arena_3d_engine.create_solo_session(
+        user_id=req.userId,
+        name=req.name,
+        character_id=req.characterId,
+        bot_count=req.botCount,
+        rules=req.rules.model_dump(),
+    )
+    return {
+        "success": True,
+        "engine": "python-fastapi-numpy",
+        "roomId": room_id,
+        "playerId": player_id,
+        "room": room_snap,
+    }
+
+
+@router.post("/sessions/{room_id}/input")
+async def push_python_player_input(room_id: str, req: PlayerInputRequest):
+    if room_id not in arena_3d_engine.sessions:
+        raise HTTPException(status_code=404, detail="Python arena session not found")
+    arena_3d_engine.update_player_input(room_id, req.playerId, req.model_dump())
+    if req.action:
+        await arena_3d_engine.handle_player_action(
+            room_id,
+            req.playerId,
+            req.action,
+            {"rotY": req.rotY} if req.rotY is not None else {},
+        )
+    return {"success": True, "room": arena_3d_engine.serialize_session(arena_3d_engine.sessions[room_id])}
+
+
+@router.websocket("/ws/{room_id}/{player_id}")
+async def arena_3d_player_ws(websocket: WebSocket, room_id: str, player_id: str):
+    await websocket.accept()
+    arena_3d_engine.register_ws(room_id, player_id, websocket)
+    try:
+        session = arena_3d_engine.sessions.get(room_id)
+        if session:
+            await websocket.send_json({"type": "init", "room": arena_3d_engine.serialize_session(session)})
+
+        while True:
+            msg = await websocket.receive_json()
+            mtype = msg.get("type")
+            if mtype == "input":
+                arena_3d_engine.update_player_input(room_id, player_id, msg)
+            elif mtype == "action":
+                await arena_3d_engine.handle_player_action(room_id, player_id, str(msg.get("action") or ""), msg)
+            elif mtype == "pause":
+                arena_3d_engine.set_paused(room_id, bool(msg.get("paused", False)))
+            elif mtype == "ping":
+                await websocket.send_json({"type": "pong", "ts": msg.get("ts")})
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        arena_3d_engine.unregister_ws(room_id, player_id)

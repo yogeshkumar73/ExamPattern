@@ -1,17 +1,42 @@
 "use client"
 
 import { useState, useEffect } from "react"
+import dynamic from "next/dynamic"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useNav } from "@/hooks/use-nav"
 import { Brain, Trophy, Gamepad2, Users, Star, Lock, Code2, Users2, Swords } from "lucide-react"
-import { LabGames } from "@/components/lab-games"
-import { CodingLabWorkspace } from "@/components/coding-lab-workspace"
-import { InterviewPrepWorkspace } from "@/components/interview-prep-workspace"
-import { BattleArena } from "@/components/battle-arena/battle-arena"
-import { ArenaChat } from "@/components/battle-arena/arena-chat"
+function SmartLabTabLoader() {
+  return (
+    <div className="py-16 flex flex-col items-center justify-center gap-3 text-muted-foreground">
+      <div className="w-8 h-8 rounded-full border-2 border-primary border-t-transparent animate-spin" />
+      <span className="text-xs font-bold tracking-wide">Loading Smart Lab tool...</span>
+    </div>
+  )
+}
+
+const LabGames = dynamic(
+  () => import("@/components/lab-games").then((m) => m.LabGames),
+  { loading: () => <SmartLabTabLoader /> }
+)
+const CodingLabWorkspace = dynamic(
+  () => import("@/components/coding-lab-workspace").then((m) => m.CodingLabWorkspace),
+  { loading: () => <SmartLabTabLoader /> }
+)
+const InterviewPrepWorkspace = dynamic(
+  () => import("@/components/interview-prep-workspace").then((m) => m.InterviewPrepWorkspace),
+  { loading: () => <SmartLabTabLoader /> }
+)
+const BattleArena = dynamic(
+  () => import("@/components/battle-arena/battle-arena").then((m) => m.BattleArena),
+  { loading: () => <SmartLabTabLoader /> }
+)
+const ArenaChat = dynamic(
+  () => import("@/components/battle-arena/arena-chat").then((m) => m.ArenaChat),
+  { loading: () => <SmartLabTabLoader /> }
+)
 
 export function SmartLab() {
   const { isRegistered } = useNav()
@@ -68,19 +93,23 @@ export function SmartLab() {
   }
 
   const updatePoints = async (delta: number) => {
-    const newPoints = Math.max(0, points + delta)
-    setPoints(newPoints)
-    updateRank(newPoints)
+    let computedPoints = 0
+    setPoints((prev) => {
+      computedPoints = Math.max(0, prev + delta)
+      updateRank(computedPoints)
+      if (userId) {
+        localStorage.setItem(`points_${userId}`, computedPoints.toString())
+      }
+      return computedPoints
+    })
 
     if (userId) {
-      localStorage.setItem(`points_${userId}`, newPoints.toString())
-      
       // Attempt to save to backend
       try {
         await fetch("/api/profile", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ userId, email: userEmail, points: newPoints })
+          body: JSON.stringify({ userId, email: userEmail, points: computedPoints })
         })
       } catch (e) {
         console.warn("Failed to update points on server, saved locally:", e)
@@ -145,17 +174,17 @@ export function SmartLab() {
   }
 
   return (
-    <div className="container mx-auto py-6 sm:py-10 px-3 sm:px-4 max-w-6xl animate-in fade-in zoom-in duration-700">
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-6 sm:mb-8 gap-4 border-b pb-6 border-indigo-500/10">
-        <div>
-          <h1 className="text-xl sm:text-3xl md:text-4xl font-black tracking-tight flex items-center gap-2 sm:gap-3 bg-clip-text text-transparent bg-gradient-to-r from-indigo-500 to-purple-600">
-            <Brain className="w-7 h-7 sm:w-10 sm:h-10 text-indigo-500 flex-shrink-0" /> 
-            SMART EXPERIMENT LAB
+    <div className="container mx-auto py-4 sm:py-8 lg:py-10 px-3 sm:px-5 max-w-7xl overflow-x-hidden animate-in fade-in zoom-in duration-700">
+      <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center mb-5 sm:mb-8 gap-3 sm:gap-4 border-b pb-4 sm:pb-6 border-indigo-500/10">
+        <div className="min-w-0">
+          <h1 className="text-xl sm:text-2xl md:text-3xl lg:text-4xl font-black tracking-tight flex items-center gap-2 sm:gap-3 bg-clip-text text-transparent bg-gradient-to-r from-indigo-500 to-purple-600">
+            <Brain className="w-6 h-6 sm:w-8 sm:h-8 lg:w-10 lg:h-10 text-indigo-500 flex-shrink-0" /> 
+            <span className="truncate">SMART EXPERIMENT LAB</span>
           </h1>
           <p className="text-muted-foreground font-bold text-xs sm:text-sm mt-1">Coding, Practice, and Activities Room</p>
         </div>
         
-        <div className="flex gap-2 sm:gap-4 flex-wrap items-center">
+        <div className="flex gap-2 sm:gap-3 flex-wrap items-center w-full lg:w-auto">
           <Button 
             variant="outline" 
             size="sm" 
@@ -165,36 +194,36 @@ export function SmartLab() {
           >
             {isSeeding ? "Seeding..." : "Seed Questions"}
           </Button>
-          <Badge className="bg-yellow-500 hover:bg-yellow-600 text-black text-xs sm:text-sm py-1 px-2.5 sm:px-4 flex gap-1.5 sm:gap-2 h-8 sm:h-9 items-center border-none">
+          <Badge className="bg-yellow-500 hover:bg-yellow-600 text-black text-xs sm:text-sm py-1 px-2.5 sm:px-3.5 flex gap-1.5 h-8 sm:h-9 items-center border-none">
             <Star className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-current shrink-0" /> {points} PTS
           </Badge>
-          <Badge className="bg-gradient-to-r from-amber-200 to-yellow-500 text-black text-xs sm:text-sm py-1 px-2.5 sm:px-4 flex gap-1.5 sm:gap-2 h-8 sm:h-9 items-center border-none">
+          <Badge className="bg-gradient-to-r from-amber-200 to-yellow-500 text-black text-xs sm:text-sm py-1 px-2.5 sm:px-3.5 flex gap-1.5 h-8 sm:h-9 items-center border-none">
             <Trophy className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" /> {rank} TIER
           </Badge>
         </div>
       </div>
 
       <Tabs defaultValue="coding" className="w-full">
-        <TabsList className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 h-auto p-1.5 sm:p-2 gap-1.5 sm:gap-2 mb-6 sm:mb-8 bg-muted/50 rounded-xl sm:rounded-2xl">
-          <TabsTrigger value="games" className="rounded-lg sm:rounded-xl font-bold py-2 sm:py-3 px-2 sm:px-3 text-xs sm:text-sm data-[state=active]:bg-indigo-500 data-[state=active]:text-white">
-            <Gamepad2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5 sm:mr-2 shrink-0" /> 
-            <span className="truncate">Games & Quizzes</span>
+        <TabsList className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 w-full h-auto p-1.5 sm:p-2 gap-1.5 sm:gap-2 mb-5 sm:mb-8 bg-muted/50 rounded-xl sm:rounded-2xl">
+          <TabsTrigger value="games" className="rounded-lg sm:rounded-xl font-bold py-2 sm:py-2.5 px-2.5 sm:px-3 text-xs sm:text-sm whitespace-nowrap data-[state=active]:bg-indigo-500 data-[state=active]:text-white">
+            <Gamepad2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5 shrink-0" /> 
+            <span>Games &amp; Quizzes</span>
           </TabsTrigger>
-          <TabsTrigger value="arena" className="rounded-lg sm:rounded-xl font-bold py-2 sm:py-3 px-2 sm:px-3 text-xs sm:text-sm data-[state=active]:bg-rose-500 data-[state=active]:text-white">
-            <Swords className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5 sm:mr-2 shrink-0" /> 
-            <span className="truncate">Battle Arena</span>
+          <TabsTrigger value="arena" className="rounded-lg sm:rounded-xl font-bold py-2 sm:py-2.5 px-2.5 sm:px-3 text-xs sm:text-sm whitespace-nowrap data-[state=active]:bg-rose-500 data-[state=active]:text-white">
+            <Swords className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5 shrink-0" /> 
+            <span>Battle Arena</span>
           </TabsTrigger>
-          <TabsTrigger value="coding" className="rounded-lg sm:rounded-xl font-bold py-2 sm:py-3 px-2 sm:px-3 text-xs sm:text-sm data-[state=active]:bg-blue-500 data-[state=active]:text-white">
-            <Code2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5 sm:mr-2 shrink-0" /> 
-            <span className="truncate">Coding Practice</span>
+          <TabsTrigger value="coding" className="rounded-lg sm:rounded-xl font-bold py-2 sm:py-2.5 px-2.5 sm:px-3 text-xs sm:text-sm whitespace-nowrap data-[state=active]:bg-blue-500 data-[state=active]:text-white">
+            <Code2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5 shrink-0" /> 
+            <span>Coding Practice</span>
           </TabsTrigger>
-          <TabsTrigger value="interview" className="rounded-lg sm:rounded-xl font-bold py-2 sm:py-3 px-2 sm:px-3 text-xs sm:text-sm data-[state=active]:bg-purple-500 data-[state=active]:text-white">
-            <Users className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5 sm:mr-2 shrink-0" /> 
-            <span className="truncate">Interview Prep</span>
+          <TabsTrigger value="interview" className="rounded-lg sm:rounded-xl font-bold py-2 sm:py-2.5 px-2.5 sm:px-3 text-xs sm:text-sm whitespace-nowrap data-[state=active]:bg-purple-500 data-[state=active]:text-white">
+            <Users className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5 shrink-0" /> 
+            <span>Interview Prep</span>
           </TabsTrigger>
-          <TabsTrigger value="community" className="col-span-2 sm:col-span-1 rounded-lg sm:rounded-xl font-bold py-2 sm:py-3 px-2 sm:px-3 text-xs sm:text-sm data-[state=active]:bg-orange-500 data-[state=active]:text-white">
-            <Users2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5 sm:mr-2 shrink-0" /> 
-            <span className="truncate">Group Discussion</span>
+          <TabsTrigger value="community" className="col-span-2 sm:col-span-2 lg:col-span-1 rounded-lg sm:rounded-xl font-bold py-2 sm:py-2.5 px-2.5 sm:px-3 text-xs sm:text-sm whitespace-nowrap data-[state=active]:bg-orange-500 data-[state=active]:text-white">
+            <Users2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5 shrink-0" /> 
+            <span>Group Discussion</span>
           </TabsTrigger>
         </TabsList>
 

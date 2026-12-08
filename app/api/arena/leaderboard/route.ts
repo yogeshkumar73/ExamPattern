@@ -50,6 +50,33 @@ function computeArenaRank(arenaPoints: number) {
   return RANK_THRESHOLDS.find((r) => arenaPoints >= r.min)?.rank || 'Unranked';
 }
 
+function buildFallbackAvatar(name?: string) {
+  return `https://ui-avatars.com/api/?name=${encodeURIComponent(name || 'Student')}&background=6366f1&color=fff`;
+}
+
+function resolveValidAvatar(rawAvatar: unknown, name?: string): string {
+  if (typeof rawAvatar === 'string') {
+    const trimmed = rawAvatar.trim();
+    if (
+      trimmed.startsWith('http://') ||
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('data:image/') ||
+      trimmed.startsWith('/')
+    ) {
+      return trimmed;
+    }
+  }
+  return buildFallbackAvatar(name);
+}
+
+function isUsableName(name: unknown): name is string {
+  return (
+    typeof name === 'string' &&
+    name.trim().length > 0 &&
+    name.trim().toLowerCase() !== 'unknown'
+  );
+}
+
 function getSortField(category: string): Record<string, 1 | -1> {
   switch (category) {
     case 'coding':
@@ -210,22 +237,22 @@ async function fetchFromMongoDB(
   });
 
   const leaderboard = uniqueUsers.map((u: any, i: number) => {
-    const arenaPts = Number(u.arenaPoints || 0);
+    const rawArenaPts = Number(u.arenaPoints || 0);
+    const effectiveArenaPts =
+      rawArenaPts > 0 ? rawArenaPts : u.xp ? Math.round(Number(u.xp) * 0.6) : 1200;
     const categoryScore =
-      category !== 'global' ? Number(u.gameStats?.[category]?.xp ?? u.xp ?? arenaPts) : undefined;
-    const avatarUrl =
-      u.photoUrl ||
-      `https://ui-avatars.com/api/?name=${encodeURIComponent(u.name || 'Student')}&background=6366f1&color=fff`;
+      category !== 'global' ? Number(u.gameStats?.[category]?.xp ?? u.xp ?? effectiveArenaPts) : undefined;
+    const displayName = isUsableName(u.name) ? u.name.trim() : 'Student Gladiator';
+    const avatarUrl = resolveValidAvatar(u.photoUrl, displayName);
 
     return {
       rank: skip + i + 1,
       userId: String(u._id),
-      name: u.name || 'Student Gladiator',
+      name: displayName,
       email: u.email || '',
       avatar: avatarUrl,
-      arenaPoints: arenaPts > 0 ? arenaPts : u.xp ? Math.round(u.xp * 0.6) : 1200,
-      arenaRank:
-        u.arenaRank && u.arenaRank !== 'Unranked' ? u.arenaRank : computeArenaRank(arenaPts),
+      arenaPoints: effectiveArenaPts,
+      arenaRank: computeArenaRank(effectiveArenaPts),
       xp: Number(u.xp || 0),
       level: Number(u.level || 1),
       wins: Number(u.wins || 0),
@@ -261,6 +288,94 @@ async function fetchFromMongoDB(
   };
 }
 
+function mergeLeaderboardEntries(
+  dbPayload: Record<string, unknown>,
+  pyPayload: Record<string, unknown> | null,
+  category: string
+): Record<string, unknown> {
+  const dbEntries = Array.isArray(dbPayload.leaderboard) ? [...(dbPayload.leaderboard as any[])] : [];
+  if (!pyPayload || !Array.isArray(pyPayload.leaderboard) || pyPayload.leaderboard.length === 0) {
+    return dbPayload;
+  }
+
+  const byUserId = new Map<string, any>();
+  for (const entry of dbEntries) {
+    if (entry?.userId) byUserId.set(String(entry.userId), entry);
+  }
+
+  for (const pyEntry of pyPayload.leaderboard as any[]) {
+    const uid = String(pyEntry?.userId || '');
+    if (!uid) continue;
+
+    const existing = byUserId.get(uid);
+    if (existing) {
+      const mergedName = isUsableName(existing.name)
+        ? existing.name
+        : isUsableName(pyEntry.name)
+          ? pyEntry.name.trim()
+          : 'Student Gladiator';
+      const mergedPoints = Math.max(Number(existing.arenaPoints || 0), Number(pyEntry.arenaPoints || 0));
+      const mergedXp = Math.max(Number(existing.xp || 0), Number(pyEntry.xp || 0));
+      const mergedWins = Math.max(Number(existing.wins || 0), Number(pyEntry.wins || 0));
+      const mergedLosses = Math.max(Number(existing.losses || 0), Number(pyEntry.losses || 0));
+      const mergedTotal = Math.max(
+        Number(existing.totalBattles || 0),
+        Number(pyEntry.totalBattles || 0),
+        mergedWins + mergedLosses
+      );
+
+      byUserId.set(uid, {
+        ...existing,
+        name: mergedName,
+        avatar: resolveValidAvatar(existing.avatar || pyEntry.avatar, mergedName),
+        arenaPoints: mergedPoints,
+        arenaRank: computeArenaRank(mergedPoints),
+        xp: mergedXp,
+        level: Math.max(Number(existing.level || 1), Number(pyEntry.level || 1)),
+        wins: mergedWins,
+        losses: mergedLosses,
+        totalBattles: mergedTotal,
+        winRate:
+          mergedWins + mergedLosses > 0
+            ? Math.round((mergedWins / (mergedWins + mergedLosses)) * 100)
+            : Number(existing.winRate || 0),
+        currentStreak: Math.max(Number(existing.currentStreak || 0), Number(pyEntry.currentStreak || 0)),
+        accuracy: Math.max(Number(existing.accuracy || 0), Number(pyEntry.accuracy || 0)),
+        categoryXP:
+          category !== 'global'
+            ? Math.max(Number(existing.categoryXP ?? 0), Number(pyEntry.categoryXP ?? 0))
+            : undefined,
+      });
+    } else if (isUsableName(pyEntry.name)) {
+      const pts = Number(pyEntry.arenaPoints || 0);
+      byUserId.set(uid, {
+        ...pyEntry,
+        name: pyEntry.name.trim(),
+        avatar: resolveValidAvatar(pyEntry.avatar, pyEntry.name.trim()),
+        arenaRank: computeArenaRank(pts),
+      });
+    }
+  }
+
+  const merged = Array.from(byUserId.values());
+  merged.sort((a, b) => {
+    const scoreA = category !== 'global' ? Number(a.categoryXP ?? a.xp ?? a.arenaPoints ?? 0) : Number(a.arenaPoints ?? 0);
+    const scoreB = category !== 'global' ? Number(b.categoryXP ?? b.xp ?? b.arenaPoints ?? 0) : Number(b.arenaPoints ?? 0);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    if (Number(b.xp ?? 0) !== Number(a.xp ?? 0)) return Number(b.xp ?? 0) - Number(a.xp ?? 0);
+    return Number(b.wins ?? 0) - Number(a.wins ?? 0);
+  });
+
+  const ranked = merged.map((entry, idx) => ({ ...entry, rank: idx + 1 }));
+  return {
+    success: true,
+    leaderboard: ranked,
+    category,
+    total: ranked.length,
+    source: 'merged',
+  };
+}
+
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const category = searchParams.get('category') || 'global';
@@ -291,17 +406,14 @@ export async function GET(req: NextRequest) {
         'prediction',
       ].includes(category);
 
-      if (isPythonSupportedCategory) {
-        const pyPayload = await fetchFromBattleService(category, limit, page);
-        if (pyPayload) {
-          leaderboardCache.set(cacheKey, { payload: pyPayload, timestamp: Date.now() });
-          return pyPayload;
-        }
-      }
+      const [dbPayload, pyPayload] = await Promise.all([
+        fetchFromMongoDB(category, limit, page),
+        isPythonSupportedCategory ? fetchFromBattleService(category, limit, page) : Promise.resolve(null),
+      ]);
 
-      const dbPayload = await fetchFromMongoDB(category, limit, page);
-      leaderboardCache.set(cacheKey, { payload: dbPayload, timestamp: Date.now() });
-      return dbPayload;
+      const finalPayload = mergeLeaderboardEntries(dbPayload, pyPayload, category);
+      leaderboardCache.set(cacheKey, { payload: finalPayload, timestamp: Date.now() });
+      return finalPayload;
     })().finally(() => {
       inFlightRequests.delete(cacheKey);
     });
